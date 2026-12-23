@@ -1,4 +1,4 @@
-"""What the supervisor, the measure and the platforms' process trees share."""
+"""What the supervisor, the platforms' process trees and the Windows helper share."""
 
 import datetime
 import json

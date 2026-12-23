@@ -1,29 +1,26 @@
 """The runbudget command.
 
-runbudget [--table PATH] [--entry NAME] --wall-seconds S -- COMMAND...
-    Run COMMAND held to its entry's instruction budget for this platform in PATH (budgets.toml) and to S
-    seconds of wall time; exit with its exit code, BROKE past a budget or stalled, UNCHECKED when it
-    cannot be checked. Its report and any breach go to standard error.
-runbudget measure [--runs N] -- COMMAND...
-    Run COMMAND N times (1), each of which must exit 0 and hold the same runs, and print the most every run it
-    holds retired, nested ones included, as TOML lines for each table that keep the margin an entry sets there
-    already. COMMAND's standard output, each run's counts and its limit go to standard error. Writes nothing.
-runbudget platform
-    Print this machine's row in a budget table.
+runbudget --budget PLATFORM=N... [--percent P] [--extra N] [--wall-seconds S] -- COMMAND...
+    Run COMMAND held to the N instructions it measured on this platform, such as linux-x86_64, plus a margin.
+runbudget --limit PLATFORM=N... [--wall-seconds S] -- COMMAND...
+    Run COMMAND held to N instructions, an assigned number, with no margin.
+runbudget measure -- COMMAND...
+    Run COMMAND and report the instructions it took, and those of every run held below it beside the number that
+    run was given. No run is held to its number meanwhile, only to its wall limit.
 runbudget windows install --user USER
     Install the helper that counts instructions for USER's runs on Windows; as an administrator.
 runbudget windows uninstall
     Remove it; as an administrator.
+
+Reports go to standard error. The exit code is COMMAND's, 124 past the budget, 125 when the run could not be checked.
 """
 
 import argparse
-import math
 import os
+import re
 import sys
-from pathlib import Path
 
 import runbudget
-from runbudget import _measure
 
 if sys.platform == "win32":
     from runbudget import _install
@@ -31,41 +28,59 @@ if sys.platform == "win32":
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["measure"]:
-        parser = argparse.ArgumentParser(prog="runbudget measure")
-        parser.add_argument("--runs", type=_positive, default=1, help="how many times to run COMMAND")
-        parser.add_argument("command", nargs="+")
-        args = parser.parse_args(argv[1:])
-        return runbudget._exit_code(lambda: (_measure.main(args.command, args.runs), None))
-    if argv == ["platform"]:
-        return runbudget._exit_code(_platform)
     if argv[:1] == ["windows"]:
         return _windows(argv[1:])
-    parser = argparse.ArgumentParser(prog="runbudget", description=__doc__.split("\n\n")[1].strip())
-    parser.add_argument("--table", type=Path, default=Path(runbudget.TABLE))
-    parser.add_argument("--entry", help="the entry's name in the table; the command line by default")
-    parser.add_argument("--wall-seconds", type=_seconds, required=True)
+    if argv[:1] == ["measure"]:
+        parser = argparse.ArgumentParser(prog="runbudget measure")
+        parser.add_argument("command", nargs="+")
+        command = parser.parse_args(argv[1:]).command
+        return runbudget._exit_code(lambda: _measure(command))
+    parser = argparse.ArgumentParser(
+        prog="runbudget", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    numbers = parser.add_mutually_exclusive_group(required=True)
+    numbers.add_argument("--budget", action="append", type=_number, metavar="PLATFORM=N")
+    numbers.add_argument("--limit", action="append", type=_number, metavar="PLATFORM=N")
+    parser.add_argument("--percent", type=float, default=runbudget.PERCENT)
+    parser.add_argument("--extra", type=int, default=runbudget.EXTRA)
+    parser.add_argument("--wall-seconds", type=float)
     parser.add_argument("command", nargs="+")
     args = parser.parse_args(argv)
-    entry = args.entry or " ".join(args.command)
-    return runbudget._exit_code(
-        lambda: runbudget._supervise(
-            args.command,
-            wall_seconds=args.wall_seconds,
-            table=args.table,
-            entry=entry,
-            name=entry,
-            cwd=None,
-            env=os.environ,
-            stops=runbudget._STOPS,
-            hint=["runbudget", *argv],
+    try:
+        budget = runbudget._Budget(
+            args.budget and dict(args.budget),
+            args.limit and dict(args.limit),
+            args.percent,
+            args.extra,
+            args.wall_seconds,
         )
+    except ValueError as error:
+        print(f"{parser.format_usage()}runbudget: error: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    return runbudget._exit_code(lambda: _supervise(args.command, budget, ["runbudget", *argv]))
+
+
+def _measure(command):
+    os.environ[runbudget.MEASURE] = runbudget._token()
+    return _supervise(command, runbudget._Budget({}), command)
+
+
+def _supervise(command, budget, started_as):
+    return runbudget._supervise(
+        command,
+        budget,
+        name=runbudget._line(command),
+        started_as=started_as,
+        env=os.environ,
+        stops=runbudget._STOPS,
     )
 
 
-def _platform():
-    print(runbudget.platform_key())
-    return 0, None
+def _number(text):
+    if not re.fullmatch(r"[^=]+=\d[\d_]*", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not PLATFORM=N, such as linux-x86_64=12_660_000_000")
+    key, _, number = text.partition("=")
+    return key, int(number)
 
 
 def _windows(argv):
@@ -79,20 +94,6 @@ def _windows(argv):
         parser.error("the helper is for native Windows")
     act = (lambda: _install.install(args.user)) if args.action == "install" else _install.uninstall
     return runbudget._exit_code(lambda: (act(), None))
-
-
-def _positive(text):
-    number = int(text)
-    if number < 1:
-        raise argparse.ArgumentTypeError(f"{text} is not a positive number")
-    return number
-
-
-def _seconds(text):
-    seconds = float(text)
-    if not (math.isfinite(seconds) and seconds > 0):
-        raise argparse.ArgumentTypeError(f"{text} is not a positive finite number of seconds")
-    return seconds
 
 
 if __name__ == "__main__":

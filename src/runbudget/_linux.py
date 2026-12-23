@@ -57,13 +57,6 @@ def started(pid):
     return None if stat is None or stat.state in (b"Z", b"X") else stat.start
 
 
-def machine_busy():
-    """CPU seconds the whole machine has been busy since boot."""
-    with open("/proc/stat", "rb") as stat:
-        user, nice, system, _, _, irq, softirq, steal = map(int, stat.readline().split()[1:9])
-    return (user + nice + system + irq + softirq + steal) / _TICK
-
-
 class Tree:
     """The processes of one run: the command and every process below this one it led to."""
 
@@ -139,10 +132,6 @@ class Tree:
     def final(self):
         """The instructions the run retired, once all of its processes have exited."""
         return self.instructions()
-
-    def cpu(self):
-        """The CPU seconds the run has used so far."""
-        return sum(stat.cpu for stat in self._walk()) + _reaped_cpu() - self._reaped
 
     def running(self):
         return [

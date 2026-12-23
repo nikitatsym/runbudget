@@ -153,7 +153,7 @@ jobs:
           uv venv /tmp/clean
           uv pip install --python /tmp/clean "$wheel"
           /tmp/clean/bin/python -c "import importlib.metadata as m, sys; sys.exit(m.version('runbudget') != '$VERSION')"
-          /tmp/clean/bin/runbudget platform
+          /tmp/clean/bin/runbudget --help
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

@@ -297,7 +297,6 @@ GetExitCodeProcess = function(kernel32, "GetExitCodeProcess", wt.BOOL, wt.HANDLE
 GetProcessTimes = function(
     kernel32, "GetProcessTimes", wt.BOOL, wt.HANDLE, *(ctypes.POINTER(ctypes.c_uint64),) * 4
 )
-GetSystemTimes = function(kernel32, "GetSystemTimes", wt.BOOL, *(ctypes.POINTER(ctypes.c_uint64),) * 3)
 QueryPerformanceCounter = function(
     kernel32, "QueryPerformanceCounter", wt.BOOL, ctypes.POINTER(ctypes.c_int64)
 )

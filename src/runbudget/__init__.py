@@ -1,16 +1,9 @@
-"""Hold a run to an instruction budget, counted over every process it starts, and kill it when it stalls or
-outlasts its wall budget.
+"""Hold a run, with every process it starts, to a budget of processor instructions.
 
-Budgets live in a table next to the code they hold, one row per platform as platform_key() names it: what each
-run retired when `runbudget measure -- COMMAND` measured it. A run's limit is that plus a margin, 3% and 2 G
-unless its entry sets its own. A run is either counted and held to its budget, or it fails, saying why. An entry
-script calls `hold()` first thing; a launcher that needs a budget of its own for one child calls `run()`; any
-other program runs under the `runbudget` command.
+A run is either counted and held to its number, or it fails, saying why it could not be.
 """
 
 import contextlib
-import functools
-import json
 import math
 import os
 import platform
@@ -18,13 +11,9 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
-import threading
 import time
-from collections import deque
 from pathlib import Path
 
-from runbudget import _measure, _table
 from runbudget._common import log
 
 if sys.platform == "linux":
@@ -36,48 +25,44 @@ elif sys.platform == "win32":
 else:
     _platform = None
 
-__all__ = ["BudgetExceeded", "Unchecked", "hold", "run", "platform_key", "TABLE"]
+__all__ = ["BudgetExceeded", "Unchecked", "hold", "run", "platform_key"]
 
-# The table an entry script's budgets come from, next to the script.
-TABLE = "budgets.toml"
+# The margin a measured number gets unless the run sets its own.
+PERCENT = 20
+EXTRA = 2_000_000_000
+# Seconds between two reads of a run's count, however fast the processor and far the limit.
+READ_STEP = 0.05
 # How long a killed run has to exit on its stop signal, removing its temporary files, before it is killed outright.
 GRACE = 2.0
-# A run whose processes together use less than STALL_SHARE of one core over STALL_SECONDS has stalled.
-STALL_SECONDS = 120.0
-STALL_SHARE = 0.01
-# How often the run's CPU time is read for the stall check.
-STALL_STEP = 5.0
-# Instructions a core retires in a second at most, 5 GHz at 4 a cycle: how soon a run may reach its budget, which
-# spaces the reads of its count. A rough figure, which bounds no overshoot.
-PEAK_RATE = 2e10
-SHORTEST_WAIT = 0.05
-# Exit codes of hold() and the command line: a run past a budget, and one that could not be checked.
+# Exit codes of hold() and the command line: a run past its budget, and one that could not be checked.
 BROKE = 124
 UNCHECKED = 125
+# Each names a process that must still run, as _token() gives it: the supervisor of a held script, which the
+# script takes out of its environment, and `runbudget measure`, for every run below it.
 HELD = "RUNBUDGET_HELD"
-CORES = os.cpu_count()
+MEASURE = "RUNBUDGET_MEASURE"
 SHOWN_PROCESSES = 12
 SHOWN_COMMAND = 160
 _ARCHITECTURES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
 _SYSTEMS = {"linux": "linux", "darwin": "macos", "win32": "windows"}
+_STOP = signal.SIGBREAK if sys.platform == "win32" else signal.SIGTERM
+# Ctrl-C reaches the run as well, which shows it as it likes; the supervisor only kills the run.
+_STOPS = (_STOP, signal.SIGINT)
 
 _held = False
-# While a run is killed and cleaned up, the stop signals that arrive meanwhile; None otherwise.
-_deferred = None
 
 
 class BudgetExceeded(RuntimeError):
-    """A run went past its instruction or wall budget, or stalled, and was killed with every process it
-    started."""
+    """A run went past its instructions or its wall limit; whatever still ran was killed."""
 
 
 class Unchecked(RuntimeError):
-    """A run's work could not be checked against a budget: its platform has no row in the table, nothing
-    counts instructions where it runs, or the count missed part of it."""
+    """A run could not be checked: it has no number for this platform, nothing counts instructions here, or the
+    count is not the run's whole work."""
 
 
 def platform_key():
-    """This machine's row in a budget table: the operating system and the architecture Python runs as, such as
+    """This machine's key in a budget: the operating system and the architecture Python runs as, such as
     "linux-x86_64", "macos-arm64" or "windows-x86_64". Unchecked when runbudget cannot count there."""
     machine = _ARCHITECTURES.get(platform.machine().lower())
     if _platform is None or machine is None:
@@ -94,86 +79,131 @@ def platform_key():
     return f"{_SYSTEMS[sys.platform]}-{machine}"
 
 
-def hold(wall_seconds, *, table=None, entry=None):
-    """Hold the rest of this script's run, with every process it starts, to its instruction budget and to
-    `wall_seconds` of wall time.
+def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=None):
+    """Hold the rest of this script's run, with every process it starts, to a number of instructions.
 
-    The budget is this platform's row in `table`, by default `budgets.toml` next to the script, for `entry`, by
-    default the script's name and arguments, as in "dev.py check". Call it first thing in an entry script, from
-    the main thread, before heavy imports: this process becomes the run's supervisor and starts the script
-    again, from the top, as its child, where hold() returns. The child's standard input is the null device, and
-    it takes the one-time marker its supervisor leaves it in RUNBUDGET_HELD; a marker that is not its own
-    supervisor's, as one an environment carried on to another process, fails it with UNCHECKED. Once the run is
-    over the supervisor reports on standard error the instructions, CPU and wall time it used and exits with the
-    child's exit code (128 + N when signal N killed it). Past a budget or stalled it kills the whole run and exits
-    BROKE; a run that cannot be checked exits UNCHECKED; either way it says why. In the child, SIGTERM
-    (CTRL_BREAK on Windows) raises SystemExit, so `finally` blocks get the grace before the kill. A held script
-    that runs another held script holds that one to its own budget as well.
+    `budget` is what the run took when it was measured, by platform: {"linux-x86_64": 12_660_000_000}. The run may
+    take `percent` of that and `extra` instructions more. `limit`, given instead and by platform too, is an assigned
+    number, with no margin. `wall_seconds` limits the run's wall time as well.
+
+    Call it once, first thing in the script, from the main thread and before heavy imports: this process becomes
+    the run's supervisor and starts the script again, from the top, as its child, where hold() returns. The child's
+    standard input is the null device; SIGTERM (CTRL_BREAK on Windows) raises SystemExit in it, so `finally` blocks
+    get GRACE seconds before the kill. The supervisor reports on standard error and exits with the child's exit code
+    (128 + N when signal N killed it), BROKE past the budget, or UNCHECKED when the run could not be checked.
     """
     global _held
     if _held:
         raise RuntimeError("hold() was already called in this process")
     _held = True
-    marker = os.environ.pop(HELD, None)
-    if marker is not None:
-        code = _exit_code(lambda: _claim(marker))
-        if code:
-            sys.exit(code)
-        signal.signal(_STOP, _terminated)
-        return
-    script = Path(sys.argv[0]).resolve()
-    name = " ".join([script.name, *sys.argv[1:]])
-
-    def supervise():
-        with _marker() as path:
-            return _supervise(
-                [sys.executable, *sys.orig_argv[1:]],
-                wall_seconds=wall_seconds,
-                table=Path(table) if table else script.with_name(TABLE),
-                entry=entry or name,
-                name=name,
-                cwd=None,
-                env={**os.environ, HELD: path},
-                stops=_STOPS,
-                hint=sys.orig_argv,
+    budget = _Budget(budget, limit, percent, extra, wall_seconds)
+    supervisor = os.environ.pop(HELD, None)
+    if supervisor is None:
+        sys.exit(
+            _exit_code(
+                lambda: _supervise(
+                    [sys.executable, *sys.orig_argv[1:]],
+                    budget,
+                    name=" ".join([Path(sys.argv[0]).name, *sys.argv[1:]]),
+                    started_as=sys.orig_argv,
+                    env={**os.environ, HELD: _token()},
+                    stops=_STOPS,
+                )
             )
+        )
+    code = _exit_code(lambda: _go_on(supervisor))
+    if code:
+        sys.exit(code)
+    signal.signal(_STOP, _terminated)
 
-    sys.exit(_exit_code(supervise))
 
-
-def run(command, *, wall_seconds, table, entry, name=None, cwd=None, env=None):
-    """Run `command` within its instruction budget, the row for `entry` in `table` for this platform, and
-    `wall_seconds` of wall time, counted over every process it starts, and return its exit code as
+def run(
+    command,
+    budget=None,
+    *,
+    limit=None,
+    percent=PERCENT,
+    extra=EXTRA,
+    wall_seconds=None,
+    name=None,
+    cwd=None,
+    env=None,
+):
+    """Run `command` held to a number of instructions, given as to hold(), and return its exit code as
     subprocess.Popen.returncode gives it.
 
-    The command runs in `cwd` with `env`, by default this process's, and the null device as its standard input.
-    The calling process supervises the run from its main thread, and on Linux must have no other children and
-    start none meanwhile: it adopts every process orphaned below it. Runs side by side go through separate
-    processes, such as the `runbudget` command. Reports `name`, by default `entry`, with the instructions, CPU
-    and wall time used, on standard error. Past a budget or stalled, the run is killed with everything it started
-    and BudgetExceeded says which, its limit, what was used and what was running. Unchecked says why a run could
-    not be checked; a missing budget names the command that measures it, by the command line this process was
-    started with. Whatever the command leaves running when it exits is killed too.
+    The command runs in `cwd` with `env`, by default this process's, and the null device as its standard input. What
+    it leaves running when it exits is killed. BudgetExceeded says what a run went past, Unchecked why it could not
+    be checked; both and the report on standard error call it `name`, by default its command line. Call it from the
+    main thread. On Linux this process must have no other children and start none meanwhile: it adopts every process
+    orphaned below it. Runs side by side go through separate processes, such as the `runbudget` command.
     """
     code, breach = _supervise(
         command,
-        wall_seconds=wall_seconds,
-        table=Path(table),
-        entry=entry,
-        name=name or entry,
-        cwd=cwd,
+        _Budget(budget, limit, percent, extra, wall_seconds),
+        name=name or _line(command),
+        started_as=sys.orig_argv,
         env=os.environ if env is None else env,
         stops=(_STOP,),
-        hint=sys.orig_argv,
+        cwd=cwd,
     )
     if breach:
         raise BudgetExceeded(breach)
     return code
 
 
-_STOP = signal.SIGBREAK if sys.platform == "win32" else signal.SIGTERM
-# Ctrl-C reaches the run as well, which shows it as it likes; the supervisor only kills the run.
-_STOPS = (_STOP, signal.SIGINT)
+class _Budget:
+    """What a run is held to: `numbers` of instructions by platform, measured, which get a margin, or assigned,
+    and the seconds of wall time it may take, or None."""
+
+    def __init__(self, budget, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=None):
+        if (budget is None) == (limit is None):
+            raise ValueError("a run takes either a budget, which is what it measured, or an assigned limit")
+        self.assigned = budget is None
+        self.numbers = limit if self.assigned else budget
+        for key, number in self.numbers.items():
+            if type(number) is not int or number <= 0:
+                raise ValueError(f"{key}: {number!r} is not a positive whole number of instructions")
+        if self.assigned and (percent, extra) != (PERCENT, EXTRA):
+            raise ValueError("a limit takes no margin: percent and extra go with a measured budget")
+        if not (0 <= percent < math.inf and 0 <= extra < math.inf):
+            raise ValueError(f"a margin is at least 0% and 0 instructions, not {percent}% and {extra}")
+        if wall_seconds is not None and not 0 < wall_seconds < math.inf:
+            raise ValueError(f"wall_seconds must be a positive finite number, not {wall_seconds!r}")
+        self.percent, self.extra, self.wall_seconds = percent, extra, wall_seconds
+
+    def most(self, key):
+        """The most instructions the run may take on the platform `key`."""
+        number = self.numbers[key]
+        return number if self.assigned else number + math.ceil(number * self.percent / 100 + self.extra)
+
+    def beside(self, key, used):
+        """How the instructions `used` compare with the number for `key`, if there is one."""
+        number = self.numbers.get(key)
+        if number is None:
+            return ""
+        if self.assigned:
+            return f", {used / number:.0%} of its limit of {number:_}"
+        return f", was {number:_} ({used / number - 1:+.1%})"
+
+    def missing(self, key, measure):
+        """What a run without a number for `key` lacks, and the command that measures it."""
+        kind = "limit" if self.assigned else "budget"
+        others = f", only for {', '.join(self.numbers)}" if self.numbers else ""
+        return f"has no {kind} for {key}{others}. Measure it with `{measure}`"
+
+    def advice(self, key, measure):
+        """The limit of a run that went past it, and what to do about that."""
+        if self.assigned:
+            return (
+                f"Its limit of {self.numbers[key]:_} is assigned, not measured: make the run cheaper, cutting its "
+                "checks down to the key ones, and leave the limit as it is."
+            )
+        return (
+            f"Its limit is {self.most(key):_}: {self.numbers[key]:_} measured before + {self.percent:g}% + "
+            f"{self.extra:_}. Find what got dearer and make it cheaper, or raise the number on purpose: `{measure}` "
+            "prints the new one beside the old."
+        )
 
 
 def _exit_code(supervise):
@@ -188,197 +218,114 @@ def _exit_code(supervise):
     if breach:
         log("ERROR", breach)
         return BROKE
+    return _status(code)
+
+
+def _status(code):
+    """`code`, a Popen.returncode, as a shell gives it."""
     return 128 - code if code < 0 else code
 
 
-def _identity():
-    """This process's pid and when it started, which no later process with its pid shares; Unchecked where
-    runbudget cannot run."""
+def _token():
+    """This process's pid and when it started, which no later process with its pid shares."""
     platform_key()
-    return {"pid": os.getpid(), "started": _platform.started(os.getpid())}
+    return f"{os.getpid()}:{_platform.started(os.getpid())}"
 
 
-def _runs(identity):
-    """Whether the process `identity`, as _identity() gave it, still runs."""
-    platform_key()
-    return _platform.started(identity["pid"]) == identity["started"]
-
-
-@contextlib.contextmanager
-def _marker():
-    """The path of a one-time marker for the run's child, naming this process as its supervisor."""
-    identity = _identity()
-    descriptor, path = tempfile.mkstemp(prefix="runbudget-held-", suffix=".json")
-    with os.fdopen(descriptor, "w") as file:
-        json.dump(identity, file)
-    try:
-        yield path
-    finally:
-        Path(path).unlink(missing_ok=True)
-
-
-def _claim(marker):
-    """Take the one-time marker that the hold() supervising this process left it, and return the exit code and
-    breach of a run that goes on: 0 and None. Unchecked when it is no such marker or its supervisor has exited."""
-    try:
-        supervisor = json.loads(Path(marker).read_text())
-        os.unlink(marker)
-        running = _runs(supervisor)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+def _check_live(variable, token):
+    """Unchecked unless the process that `token`, the value of `variable`, names still runs."""
+    pid, _, started = token.partition(":")
+    now = _platform.started(int(pid)) if pid.isdecimal() else None
+    if now is None or str(now) != started:
         raise Unchecked(
-            f"{HELD} names {marker}, which is no marker a supervising hold() left for this process ({error!r}): "
-            f"the environment of a held script reached a process its supervisor did not start. Unset {HELD} there"
-        ) from error
-    if not running:
-        raise Unchecked(f"{HELD} names a supervisor, process {supervisor['pid']}, that has exited")
+            f"{variable} is {token!r}, which names no runbudget that still runs: it was carried over from another "
+            "run. Unset it"
+        )
+
+
+def _go_on(supervisor):
+    """The exit code and breach, 0 and None, of a script that goes on under the supervisor its token names."""
+    _check_live(HELD, supervisor)
     return 0, None
 
 
-def _supervise(command, *, wall_seconds, table, entry, name, cwd, env, stops, hint):
-    """Run `command` as run() does and return its exit code and the breach message, if any. The signals in
-    `stops` raise SystemExit meanwhile, so that the run is killed before this process exits."""
-    if threading.current_thread() is not threading.main_thread():
-        raise RuntimeError("a run is supervised from the main thread, where stop signals arrive")
-    measuring = _measure.current()
-    if measuring is None:
-        _check_wall(wall_seconds)
-        budget = _table.budget(table, platform_key(), entry, name, _measure_command(hint))
-        code, breach, _ = _hold_to(budget, command, wall_seconds, name=name, cwd=cwd, env=env, stops=stops)
-        return code, breach
-    # Recorded before anything can fail, so that a failure its command ignores leaves the measure without a number.
-    record = measuring.start(table, entry)
-    key = ended = None
-    try:
-        _check_wall(wall_seconds)
-        key = platform_key()
-        ended = _hold_to(None, command, wall_seconds, name=name, cwd=cwd, env=env, stops=stops)
-        return ended[:2]
-    finally:
-        record.end(key, ended, sys.exception())
-
-
-def _check_wall(wall_seconds):
-    if not (type(wall_seconds) in (int, float) and math.isfinite(wall_seconds) and wall_seconds > 0):
-        raise ValueError(f"wall_seconds must be a positive finite number of seconds, not {wall_seconds!r}")
-
-
-def _hold_to(budget, command, wall_seconds, *, name, cwd, env, stops):
-    """Run `command` held to `budget`, a _table.Budget or None under a measure, and `wall_seconds`, and return its
-    exit code, the breach message or None, and its count."""
-    global _deferred
-    limit = None if budget is None else budget.limit
-    env = {**env, **_measure.passed_on()}
-    started = time.monotonic()
-    busy = _platform.machine_busy()
-    arrived = []
-    with _stopping(stops):
-        tree = _platform.Tree()
-        watched = False
-        try:
-            try:
-                tree.start(command, cwd, env)
-                broken = _watch(tree, limit, wall_seconds, started)
-                wall = time.monotonic() - started
-                if broken is None:
-                    left = tree.running()
-                    if left:
-                        log(
-                            "WARN",
-                            f"{name} exited and left these running, which are killed now:\n{_listing(left)}",
-                        )
-                watched = True
-            finally:
-                # Stop signals wait until the run is killed and cleaned up. Each step runs even when one before it
-                # failed: the last failure is raised, with those before it in its context.
-                _deferred = arrived
-                try:
-                    try:
-                        cpu = tree.kill()
-                        counted = tree.final() if watched else None
-                    finally:
-                        tree.close()
-                finally:
-                    _deferred = None
-        finally:
-            for number in arrived[:1]:
-                signal.raise_signal(number)
-    code = tree.returncode
-    elapsed = time.monotonic() - started
-    other = max(0.0, _platform.machine_busy() - busy - cpu) / elapsed
-    rest = (
-        f"{cpu:.1f} s CPU, {wall:.1f} s wall of {wall_seconds:g} s; the rest of the machine kept {other:.1f} of "
-        f"{CORES} cores busy"
-    )
-    work = f"{counted.value:_} instructions" + (" measured" if limit is None else f" of {limit:_}")
-    log("INFO", f"{name}: {work}, {rest}")
-    # A count that fell short is still a floor, so reaching the budget is a breach; one that may hold work that
-    # was not the run's proves none, even when a live read seemed to.
-    if broken is not None and broken[0] == "instruction" and not counted.floor:
-        broken = None
-    if broken is None and limit is not None and counted.floor and counted.value >= limit:
-        broken = "instruction", limit, []
-    if broken is None and wall >= wall_seconds:
-        broken = "wall", wall_seconds, []
-    breach = _breach(name, *broken, counted.value, wall, cpu, other, budget) if broken else None
-    if breach is None and counted.problem:
-        raise Unchecked(f"{name}: {counted.problem}, so the run is not checked")
-    return code, breach, counted
-
-
-def _measure_command(hint):
-    """The command that measures the budgets of the runs `hint`, a command line, holds."""
-    join = subprocess.list2cmdline if sys.platform == "win32" else shlex.join
-    return f"runbudget measure -- {join(hint)}"
-
-
-def _watch(tree, budget, wall_seconds, started):
-    """Wait until the command exits and return None, or until a budget runs out or the run stalls and
-    return the budget or "stall", its limit and the processes running."""
-    used = 0
-    # Seconds since the start and the run's CPU seconds then, the oldest at least STALL_SECONDS back once
-    # the run has gone on that long.
-    samples = deque([(0.0, 0.0)])
-    while True:
-        wall = time.monotonic() - started
-        timeout = min(wall_seconds, samples[-1][0] + STALL_STEP) - wall
-        if budget is not None:
-            timeout = min(timeout, (budget - used) / (CORES * PEAK_RATE))
-        if tree.wait(max(SHORTEST_WAIT, timeout)):
-            return None
-        wall = time.monotonic() - started
-        if budget is not None:
-            count = tree.instructions()
-            used = count.value
-            if count.floor and used >= budget:
-                return "instruction", budget, tree.running()
-        if wall >= wall_seconds:
-            return "wall", wall_seconds, tree.running()
-        if wall >= samples[-1][0] + STALL_STEP:
-            samples.append((wall, tree.cpu()))
-            while len(samples) > 1 and wall - samples[1][0] >= STALL_SECONDS:
-                samples.popleft()
-            since, before = samples[0]
-            if wall - since >= STALL_SECONDS and samples[-1][1] - before < STALL_SHARE * (wall - since):
-                return ("stall", (wall - since, samples[-1][1] - before), tree.running())
-
-
-def _breach(name, kind, limit, running, instructions, wall, cpu, other, budget):
-    if kind == "stall":
-        start = f"{name} stalled: it used {limit[1]:.1f} s of CPU in the last {limit[0]:.0f} s"
-    elif kind == "instruction":
-        start = (
-            f"{name} broke its instruction budget: {instructions:_} instructions of {limit:_} ({budget}) in "
-            f"{cpu:.1f} s CPU"
-        )
+def _supervise(command, budget, *, name, started_as, env, stops, cwd=None):
+    """Run `command` as run() does and return its exit code and the breach message or None. The signals in `stops`
+    raise SystemExit meanwhile. `started_as` is the command line that leads to this run."""
+    key = platform_key()
+    measure = _line(["runbudget", "measure", "--", *started_as])
+    measuring = os.environ.get(MEASURE)
+    limit = None
+    if measuring is not None:
+        _check_live(MEASURE, measuring)
+        env = {**env, MEASURE: measuring}
+    elif key in budget.numbers:
+        limit = budget.most(key)
     else:
-        start = f"{name} broke its wall budget: {wall:.1f} s of {limit:g} s"
-    message = f"{start}, while the rest of the machine kept {other:.1f} of {CORES} cores busy."
-    if not running:
-        return message + " It had exited by then."
-    return (
-        f"{message} It was killed with every process it started; running at that moment, with the CPU "
-        f"seconds each had used:\n{_listing(running)}"
+        raise Unchecked(f"{name} {budget.missing(key, measure)}")
+    started = time.monotonic()
+    wall = None
+    with _Signals(stops) as signals:
+        tree = _platform.Tree()
+        try:
+            tree.start(command, cwd, env)
+            stopped = _watch(tree, limit, budget.wall_seconds, started)
+            wall = time.monotonic() - started
+            if stopped is None and (left := tree.running()):
+                log("WARN", f"{name} exited and left these running, which are killed now:\n{_listing(left)}")
+        finally:
+            # Each step runs even when one before it failed: the last failure is raised, with those before it in
+            # its context.
+            with signals.waiting():
+                try:
+                    cpu = tree.kill()
+                    count = None if wall is None else tree.final()
+                finally:
+                    tree.close()
+    spent = f"{count.value:_} instructions on {key}"
+    took = f"{cpu:.1f} s CPU, {wall:.1f} s wall"
+    running = (
+        f"\nRunning when it was stopped, with the CPU seconds of each:\n{_listing(stopped)}"
+        if stopped
+        else ""
     )
+    if _past(count, limit):
+        end = "exited" if stopped is None else "was stopped"
+        advice = budget.advice(key, measure)
+        return tree.returncode, f"{name} broke its budget: {spent} when it {end}, {took}. {advice}{running}"
+    if stopped is not None and budget.wall_seconds is not None and wall >= budget.wall_seconds:
+        return tree.returncode, (
+            f"{name} broke its wall limit of {budget.wall_seconds:g} s: {spent}, {took}.{running}"
+        )
+    if count.problem:
+        raise Unchecked(f"{name}: {count.problem}, so the run is not checked")
+    if tree.returncode:
+        log("INFO", f"{name} exited with {_status(tree.returncode)} after {spent}; {took}")
+    else:
+        log("INFO", f"{name}: {spent}{budget.beside(key, count.value)}; {took}")
+    return tree.returncode, None
+
+
+def _watch(tree, limit, wall_seconds, started):
+    """Wait until the command exits and return None, or until the run is past `limit` instructions or
+    `wall_seconds`, None being no limit, and return the processes running then."""
+    while not tree.wait(READ_STEP):
+        late = wall_seconds is not None and time.monotonic() - started >= wall_seconds
+        if _past(tree.instructions(), limit) or late:
+            return tree.running()
+    return None
+
+
+def _past(count, limit):
+    """Whether `count` proves a run past `limit`. One that missed part of the run does; one that may hold work that
+    was not the run's proves nothing."""
+    return limit is not None and count.floor and count.value > limit
+
+
+def _line(command):
+    """`command` as a line for this system's shell."""
+    parts = [str(part) for part in command]
+    return subprocess.list2cmdline(parts) if sys.platform == "win32" else shlex.join(parts)
 
 
 def _listing(processes):
@@ -404,26 +351,42 @@ def _terminated(number, frame):
     raise SystemExit(128 + number)
 
 
-@contextlib.contextmanager
-def _stopping(stops):
-    """For the duration, the signals `stops` raise SystemExit, so that the run is killed before this process
-    exits, and SIGINT, when it is not one of them, does what it did; while the run is killed, they wait."""
-    previous = {number: signal.getsignal(number) for number in {*stops, signal.SIGINT}}
-    for number, handler in previous.items():
-        signal.signal(number, functools.partial(_stopped, number in stops, handler))
-    try:
-        yield
-    finally:
-        for number, handler in previous.items():
+class _Signals:
+    """For the duration, the signals `stops` raise SystemExit, so that the run is killed before this process exits,
+    and SIGINT, when it is not one of them, does what it did."""
+
+    def __init__(self, stops):
+        self._stops = stops
+        self._arrived = None
+
+    def __enter__(self):
+        self._previous = {number: signal.getsignal(number) for number in {*self._stops, signal.SIGINT}}
+        for number in self._previous:
+            signal.signal(number, self._handle)
+        return self
+
+    def __exit__(self, *error):
+        for number, handler in self._previous.items():
             signal.signal(number, handler)
 
+    @contextlib.contextmanager
+    def waiting(self):
+        """For the duration, the signals wait, and the first that came acts at its end."""
+        self._arrived = []
+        try:
+            yield
+        finally:
+            arrived, self._arrived = self._arrived, None
+            for number in arrived[:1]:
+                signal.raise_signal(number)
 
-def _stopped(stop, previous, number, frame):
-    if _deferred is not None:
-        _deferred.append(number)
-    elif stop:
-        raise SystemExit(128 + number)
-    elif callable(previous):
-        previous(number, frame)
-    elif previous != signal.SIG_IGN:
-        raise KeyboardInterrupt
+    def _handle(self, number, frame):
+        previous = self._previous[number]
+        if self._arrived is not None:
+            self._arrived.append(number)
+        elif number in self._stops:
+            raise SystemExit(128 + number)
+        elif callable(previous):
+            previous(number, frame)
+        elif previous != signal.SIG_IGN:
+            raise KeyboardInterrupt

@@ -56,13 +56,6 @@ def started(pid):
         w.CloseHandle(handle)
 
 
-def machine_busy():
-    """CPU seconds the whole machine has been busy since boot."""
-    idle, kernel, user = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
-    w.check(w.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)), "GetSystemTimes")
-    return (kernel.value - idle.value + user.value) / 1e7
-
-
 class Tree:
     """The processes of one run: a job object, and the root and its descendants as the helper's trace sees
     them."""

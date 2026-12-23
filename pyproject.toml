@@ -2,7 +2,7 @@
 name = "runbudget"
 # CI writes the release version from the v* tags at build time; this value is never published.
 version = "0.0.0"
-description = "Hold a run to an instruction budget, counted over all its processes, and kill it when it stalls"
+description = "Hold a run, with every process it starts, to a budget of processor instructions"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

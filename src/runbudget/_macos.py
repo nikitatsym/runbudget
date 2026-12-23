@@ -31,7 +31,6 @@ from runbudget._common import Count, Process, read_json, write_json
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 _PROC_PIDTBSDINFO = 3
 _PROC_PIDCOALITIONINFO = 20
-_HOST_CPU_LOAD_INFO = 3
 _ESRCH = 3
 # struct coalition_resource_usage, as uint64_t fields.
 _CPU_TIME = 3
@@ -106,16 +105,6 @@ def started(pid):
     return None if info is None else info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 
 
-def machine_busy():
-    """CPU seconds the whole machine has been busy since boot."""
-    ticks = (ctypes.c_uint32 * 4)()  # user, system, idle, nice
-    count = ctypes.c_uint32(4)
-    failed = _libc.host_statistics(_libc.mach_host_self(), _HOST_CPU_LOAD_INFO, ticks, ctypes.byref(count))
-    if failed:
-        raise OSError(f"host_statistics failed with kern_return_t {failed}")
-    return (ticks[0] + ticks[1] + ticks[3]) / os.sysconf("SC_CLK_TCK")
-
-
 class Tree:
     """The processes of one run: a launchd job and everything in its resource coalition, with the coalitions
     of the runs held below it."""
@@ -133,6 +122,8 @@ class Tree:
         self._coalition = None
         self._before = None
         self._registered = []
+        # What each run below used, by its registration's path, once that run is over.
+        self._finished = {}
         self._final = None
         # Whether the job was told to start the command, and whether it said how the command ended or went away.
         self._went = False
@@ -251,10 +242,6 @@ class Tree:
         """The instructions the run retired, read once its processes had exited."""
         return self._final
 
-    def cpu(self):
-        """The CPU seconds the run has used so far."""
-        return self._count()[1]
-
     def running(self):
         jobs = {self._job, *(below["job"] for below in self._below())}
         return [
@@ -354,26 +341,26 @@ class Tree:
         and those of the runs below it."""
         if self._coalition is None:
             return Count(0, "the run never started"), 0.0
-        instructions = cpu = 0
-        problems = []
-        own = {"coalition": self._coalition, "before": self._before}
-        for path, registration in [(None, own), *((path, read_json(path)) for path in self._registrations())]:
-            coalition = registration["coalition"]
-            now = registration.get("after") or _usage(coalition)
-            if now is None and path is not None:
-                # The run below may have handed on its last reading and removed its coalition meanwhile.
-                now = read_json(path).get("after")
-            if now is None:
-                problems.append(f"coalition {coalition} of its run or one below went unread")
-                continue
-            retired = now[_CPU_INSTRUCTIONS] - registration["before"][_CPU_INSTRUCTIONS]
-            if retired <= 0:
-                problems.append(
-                    f"coalition {coalition} of its run or one below counted {retired} instructions"
-                )
-            instructions += max(retired, 0)
-            cpu += max(now[_CPU_TIME] - registration["before"][_CPU_TIME], 0)
-        return Count(instructions, "; ".join(problems) or None), cpu * _TICK
+        parts = [_used(self._coalition, self._before, _usage(self._coalition))]
+        parts += [self._used_below(path) for path in self._registrations()]
+        instructions, ticks, problems = zip(*parts)
+        return Count(sum(instructions), "; ".join(filter(None, problems)) or None), sum(ticks) * _TICK
+
+    def _used_below(self, path):
+        """What the run below that `path` registers used, as _used() gives it."""
+        # A run that holds hundreds of others would otherwise read all their files again at every look.
+        if path in self._finished:
+            return self._finished[path]
+        registration = read_json(path)
+        after = registration.get("after")
+        now = after or _usage(registration["coalition"])
+        if now is None:
+            # The run below may have handed on its last reading and removed its coalition meanwhile.
+            now = after = read_json(path).get("after")
+        used = _used(registration["coalition"], registration["before"], now)
+        if after:
+            self._finished[path] = used
+        return used
 
     def _members(self):
         """(pid, BSD info) of every live process in the run's coalitions."""
@@ -408,6 +395,17 @@ class Tree:
                     sent.add((pid, info.pbi_start_tvsec, info.pbi_start_tvusec, numbers[0]))
                     _signal(pid, info, numbers)
             time.sleep(_KILL_STEP)
+
+
+def _used(coalition, before, now):
+    """The instructions and the ticks of CPU time `coalition` used between the readings `before` and `now`, None when
+    it went unread, and why they fall short of its work, if they do."""
+    what = f"coalition {coalition} of its run or one below"
+    if now is None:
+        return 0, 0, f"{what} went unread"
+    retired = now[_CPU_INSTRUCTIONS] - before[_CPU_INSTRUCTIONS]
+    problem = None if retired > 0 else f"{what} counted {retired} instructions"
+    return max(retired, 0), max(now[_CPU_TIME] - before[_CPU_TIME], 0), problem
 
 
 def _gone(what):
