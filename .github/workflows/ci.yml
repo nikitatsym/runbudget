@@ -1,0 +1,209 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One release at a time: PyPI's OIDC token is per run, and a second upload of a version is refused.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # tackbox has no wheel for Windows on Arm, and lint reads the same files on every system.
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: python3 dev.py lint
+
+  test:
+    name: test ${{ matrix.os }} python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04-arm, ubuntu-26.04, macos-26, windows-11-arm, windows-2025]
+        python: ["3.13", "3.14", "3.15"]
+        include:
+          # x64 runners come with a hardware counter or without one, job by job; Arm runners always count.
+          - os: ubuntu-26.04
+            counter: maybe
+          # GitHub's Macs are virtual machines whose coalitions count no instructions.
+          - os: macos-26
+            uncounted: this Mac counts no instructions
+          # GitHub's x64 Windows offers the kernel trace no InstructionRetired counter.
+          - os: windows-2025
+            uncounted: the processor offers no InstructionRetired counter
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      # Ubuntu's kernel.perf_event_paranoid of 4 refuses a user any counter.
+      - name: Let the runner's user count its own processes
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.perf_event_paranoid=2
+      # Where a counter may be missing, a run must fail for want of it (ENOENT); any other failure to count fails
+      # the job, and so does any failure where a counter is always there.
+      - name: Find whether this machine counts instructions
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          COUNTER: ${{ matrix.counter }}
+        run: |
+          set -euo pipefail
+          found=$(uv run --locked python -c '
+          import os, runbudget
+          from runbudget import _linux
+          try:
+              os.close(_linux._instruction_counter())
+          except runbudget.Unchecked as unchecked:
+              print(unchecked)
+          ')
+          echo "counter: ${found:-counts}"
+          if [ -n "$found" ]; then
+            case "$COUNTER/$found" in
+              maybe/*"failed with ENOENT"*) echo "RUNBUDGET_TEST_UNCOUNTED=failed with ENOENT" >> "$GITHUB_ENV" ;;
+              *) exit 1 ;;
+            esac
+          fi
+
+      # The helper runs as SYSTEM from a Python and a runbudget only administrators may change, as the README sets up.
+      - name: Install the Windows helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = "C:\Program Files\uv-python"
+          $env:UV_TOOL_DIR = "C:\Program Files\uv-tools"
+          $env:UV_TOOL_BIN_DIR = "C:\Program Files\uv-tools\bin"
+          $env:UV_LINK_MODE = "copy"
+          uv tool install --managed-python --python ${{ matrix.python }} .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "C:\Program Files\uv-tools\bin\runbudget.exe" windows install --user $env:USERNAME
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test
+        env:
+          RUNBUDGET_TEST_UNCOUNTED: ${{ matrix.uncounted || env.RUNBUDGET_TEST_UNCOUNTED }}
+        run: python dev.py test
+
+      - name: Remove the Windows helper
+        if: runner.os == 'Windows' && always()
+        shell: pwsh
+        run: |
+          & "C:\Program Files\uv-tools\bin\runbudget.exe" windows uninstall
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  # The next patch after the newest v* tag, the first release 0.1.0, built and checked before anything is tagged
+  # or published.
+  build:
+    needs: [lint, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Choose the version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$latest" ]; then
+            next=0.1.0
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            next="$major.$minor.$((patch + 1))"
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+      - name: Build and check what was built
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
+          grep -qx "version = \"$VERSION\"" pyproject.toml
+          uv build --out-dir dist/
+          wheel="dist/runbudget-$VERSION-py3-none-any.whl"
+          test -f "$wheel" && test -f "dist/runbudget-$VERSION.tar.gz"
+          python3 -m zipfile -l "$wheel" | grep -q "runbudget/_job.py"
+          uv venv /tmp/clean
+          uv pip install --python /tmp/clean "$wheel"
+          /tmp/clean/bin/python -c "import importlib.metadata as m, sys; sys.exit(m.version('runbudget') != '$VERSION')"
+          /tmp/clean/bin/runbudget platform
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+
+  # Tag the tested commit first, then publish what the tag names: a tag whose upload failed is skipped by the
+  # next release. Each step waits for the approval the pypi environment asks for. Rerun only the failed jobs: a
+  # whole new run takes the next number.
+  tag:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag the tested commit
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git tag "v$VERSION" "$GITHUB_SHA"
+          git push origin "v$VERSION"
+
+  publish:
+    needs: [build, tag]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # The PyPI trusted publisher names this workflow and this environment.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  release:
+    needs: [build, publish]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --title "v$VERSION" \
+            --notes "https://pypi.org/project/runbudget/$VERSION/"

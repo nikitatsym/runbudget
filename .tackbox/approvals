@@ -1,0 +1,3 @@
+src/runbudget/_linux.py#_unless_gone: no-report: any process of a run may exit and be reaped at any moment, leaving nothing to read or kill
+src/runbudget/__init__.py#_exit_code: no-report: hold() and the runbudget command end their process here, passing the error to the parent through standard error and exit code 125
+src/runbudget/_helper.py#Events.on_event: no-report: an exception cannot cross the ctypes callback; the run's state and the pipe carry the failure to its client
