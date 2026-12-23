@@ -57,20 +57,19 @@ def main(argv=None):
     except ValueError as error:
         print(f"{parser.format_usage()}runbudget: error: {error}", file=sys.stderr)
         raise SystemExit(2) from error
-    return runbudget._exit_code(lambda: _supervise(args.command, budget, ["runbudget", *argv]))
+    return runbudget._exit_code(lambda: _supervise(args.command, budget))
 
 
 def _measure(command):
     os.environ[runbudget.MEASURE] = runbudget._token()
-    return _supervise(command, runbudget._Budget({}), command)
+    return _supervise(command, runbudget._Budget({}))
 
 
-def _supervise(command, budget, started_as):
+def _supervise(command, budget):
     return runbudget._supervise(
         command,
         budget,
         name=runbudget._line(command),
-        started_as=started_as,
         env=os.environ,
         stops=runbudget._STOPS,
     )

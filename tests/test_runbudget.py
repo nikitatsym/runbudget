@@ -209,7 +209,7 @@ class DecisionTest(unittest.TestCase):
         for options, advice in (
             (
                 {"budget": {KEY: G}},
-                r"make it cheaper, or raise the number on purpose: `runbudget measure -- ",
+                r"make it cheaper, or raise the number on purpose: `runbudget measure --` in front of the same ",
             ),
             ({"limit": {KEY: G}}, r"make the run cheaper, .* and leave the limit as it is\.$"),
         ):
@@ -218,9 +218,7 @@ class DecisionTest(unittest.TestCase):
 
     def test_a_run_without_a_number_for_this_platform_never_starts(self):
         tree = FakeTree(Count(5, None))
-        expected = (
-            f"^job has no budget for {KEY}, only for another-platform. Measure it with `runbudget measure -- "
-        )
+        expected = f"^job has no budget for {KEY}, only for another-platform. Measure it: put `runbudget measure --` in "
         with self.assertRaisesRegex(runbudget.Unchecked, expected):
             self.supervise(tree, budget={"another-platform": G})
         self.assertIsNone(tree.env)

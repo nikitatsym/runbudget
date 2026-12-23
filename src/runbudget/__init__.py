@@ -105,7 +105,6 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=
                     [sys.executable, *sys.orig_argv[1:]],
                     budget,
                     name=" ".join([Path(sys.argv[0]).name, *sys.argv[1:]]),
-                    started_as=sys.orig_argv,
                     env={**os.environ, HELD: _token()},
                     stops=_STOPS,
                 )
@@ -142,7 +141,6 @@ def run(
         command,
         _Budget(budget, limit, percent, extra, wall_seconds),
         name=name or _line(command),
-        started_as=sys.orig_argv,
         env=os.environ if env is None else env,
         stops=(_STOP,),
         cwd=cwd,
@@ -186,13 +184,13 @@ class _Budget:
             return f", {used / number:.0%} of its limit of {number:_}"
         return f", was {number:_} ({used / number - 1:+.1%})"
 
-    def missing(self, key, measure):
-        """What a run without a number for `key` lacks, and the command that measures it."""
+    def missing(self, key):
+        """What a run without a number for `key` lacks, and how to measure it."""
         kind = "limit" if self.assigned else "budget"
         others = f", only for {', '.join(self.numbers)}" if self.numbers else ""
-        return f"has no {kind} for {key}{others}. Measure it with `{measure}`"
+        return f"has no {kind} for {key}{others}. Measure it: put `runbudget measure --` in front of the same command"
 
-    def advice(self, key, measure):
+    def advice(self, key):
         """The limit of a run that went past it, and what to do about that."""
         if self.assigned:
             return (
@@ -201,8 +199,8 @@ class _Budget:
             )
         return (
             f"Its limit is {self.most(key):_}: {self.numbers[key]:_} measured before + {self.percent:g}% + "
-            f"{self.extra:_}. Find what got dearer and make it cheaper, or raise the number on purpose: `{measure}` "
-            "prints the new one beside the old."
+            f"{self.extra:_}. Find what got dearer and make it cheaper, or raise the number on purpose: "
+            "`runbudget measure --` in front of the same command prints the new one beside the old."
         )
 
 
@@ -249,11 +247,10 @@ def _go_on(supervisor):
     return 0, None
 
 
-def _supervise(command, budget, *, name, started_as, env, stops, cwd=None):
+def _supervise(command, budget, *, name, env, stops, cwd=None):
     """Run `command` as run() does and return its exit code and the breach message or None. The signals in `stops`
-    raise SystemExit meanwhile. `started_as` is the command line that leads to this run."""
+    raise SystemExit meanwhile."""
     key = platform_key()
-    measure = _line(["runbudget", "measure", "--", *started_as])
     measuring = os.environ.get(MEASURE)
     limit = None
     if measuring is not None:
@@ -262,7 +259,7 @@ def _supervise(command, budget, *, name, started_as, env, stops, cwd=None):
     elif key in budget.numbers:
         limit = budget.most(key)
     else:
-        raise Unchecked(f"{name} {budget.missing(key, measure)}")
+        raise Unchecked(f"{name} {budget.missing(key)}")
     started = time.monotonic()
     wall = None
     with _Signals(stops) as signals:
@@ -291,7 +288,7 @@ def _supervise(command, budget, *, name, started_as, env, stops, cwd=None):
     )
     if _past(count, limit):
         end = "exited" if stopped is None else "was stopped"
-        advice = budget.advice(key, measure)
+        advice = budget.advice(key)
         return tree.returncode, f"{name} broke its budget: {spent} when it {end}, {took}. {advice}{running}"
     if stopped is not None and budget.wall_seconds is not None and wall >= budget.wall_seconds:
         return tree.returncode, (
