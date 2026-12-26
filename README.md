@@ -13,10 +13,10 @@ performance and efficient, under Linux or Windows; in a virtual machine or
 container that hides the processor's counter, which includes all of GitHub's
 Macs. Windows needs [a helper](#windows), installed once by an administrator.
 
-**What it does not see.** Waiting takes no instructions. A run that got slower
-because of the network, a `sleep`, a queue, or work that no longer goes in
-parallel keeps its count. A run that hangs is not noticed either, unless you
-give it a wall limit.
+**What it does not see.** Work on a GPU is not counted. Waiting takes no
+instructions: a run that got slower because of the network, a `sleep`, a queue,
+or work that no longer goes in parallel keeps its count. A run that hangs is not
+noticed either, unless you give it a wall limit.
 
 ## Use
 
@@ -38,6 +38,10 @@ $ runbudget measure -- python3 -m unittest
 ```sh
 runbudget --budget linux-x86_64=31_200_000_000 --budget macos-arm64=33_900_000_000 -- python3 -m unittest
 ```
+
+The command's standard input is empty, so give it its script and data as files:
+`python3 -` would find nothing to run there and pass, or on Windows wait
+forever.
 
 A Python script can hold itself instead:
 
@@ -113,15 +117,18 @@ platform_key()
 ```
 
 - `hold()` goes first in a script: it starts the script again, from the top,
-  as a child process and supervises it. The child's standard input is empty.
+  as a child process and supervises it. The child's standard input is empty, so
+  a script that itself came through standard input fails as unchecked.
 - `run()` holds one command, takes the same numbers as `hold()`, and returns the
   command's exit code. It raises `BudgetExceeded`, or `Unchecked` when the run
-  could not be checked. On Linux the calling process must have no other
-  children, so start parallel runs through the `runbudget` command.
+  could not be checked. On Linux the calling process must not ignore `SIGCHLD`
+  and must have no other children, so start parallel runs through the
+  `runbudget` command.
 - `platform_key()` is this machine's platform: `linux-`, `macos-` or `windows-`
   with `x86_64` or `arm64`. WSL2 is Linux.
-- `wall_seconds` kills a run that takes longer by the clock, also under
-  `measure`. Leave plenty of room, as a busy machine is slow.
+- `wall_seconds` fails a run that takes longer by the clock, and kills it if it
+  still runs, also under `measure`. Leave plenty of room, as a busy machine is
+  slow.
 
 On the command line these are `--budget`, `--limit`, `--percent`, `--extra` and
 `--wall-seconds`. `hold()` and the command exit with the run's own exit code,
@@ -197,4 +204,6 @@ python3 dev.py check   # ruff, tackbox, the tests
 ```
 
 The tests fail where this machine cannot count. `RUNBUDGET_TEST_UNCOUNTED`, set
-to the reason a run fails here, makes them test that failure instead.
+to the reason a run fails here, makes them test that failure instead. On Linux
+give `failed with ENOENT` rather than `ENOENT`: the message ends with a list of
+possible causes, which always names it.

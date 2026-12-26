@@ -10,8 +10,8 @@ import runbudget
 
 # A process of a run, as a breach lists it.
 Process = namedtuple("Process", "pid parent cpu command")
-# Instructions counted, why the count is not the run's work, or None when it is, and whether it is at most the
-# run's work all the same, as a count that missed part of the run is.
+# Instructions counted, why the count is not the run's work, or None when it is, and whether it may prove a breach
+# all the same, as a count that missed part of the run does.
 Count = namedtuple("Count", "value problem floor", defaults=(True,))
 
 

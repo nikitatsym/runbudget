@@ -1,3 +1,8 @@
 src/runbudget/_linux.py#_unless_gone: no-report: any process of a run may exit and be reaped at any moment, leaving nothing to read or kill
 src/runbudget/__init__.py#_exit_code: no-report: hold() and the runbudget command end their process here, passing the error to the parent through standard error and exit code 125
 src/runbudget/_helper.py#Events.on_event: no-report: an exception cannot cross the ctypes callback; the run's state and the pipe carry the failure to its client
+tests/test_runbudget.py: test-skip: launchd jobs are macOS's
+tests/test_runbudget.py: test-skip: perf_event_open is Linux's
+tests/test_runbudget.py: test-skip: this machine counts instructions; BudgetTest holds runs to budgets
+tests/test_runbudget.py: test-skip: this machine counts no instructions; UncountedTest checks that runs fail
+tests/test_windows.py: test-skip: the trace consumer and helper installer use Windows APIs

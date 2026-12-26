@@ -3,18 +3,18 @@
 The helper runs as SYSTEM, so neither it, nor the Python that runs it, nor the runbudget it is copied from may be
 anything a user can change: install refuses any of them that a user other than SYSTEM, the Administrators and
 TrustedInstaller may write, whose parent directories let one replace it, or that holds a link (a reparse point)
-or an access entry it does not read. It copies runbudget into %ProgramFiles%\\runbudget\\app, checks the copy the
-same way, and only then replaces the helper that runs. The scheduled task "runbudget" starts the helper at boot
-and every minute it is not running, with no time limit.
+or an access entry it does not read. It packs runbudget into one file, %ProgramFiles%\\runbudget\\helper.pyz, checks
+it the same way, and only then replaces the helper that runs. The scheduled task "runbudget" starts the helper at
+boot and every minute it is not running, with no time limit. Whatever else that directory holds is left alone.
 """
 
 import ctypes
 import os
-import shutil
 import stat
 import subprocess
 import sys
 import time
+import zipfile
 from ctypes import wintypes as wt
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -26,8 +26,11 @@ from runbudget._common import log, read_json
 
 TASK = "runbudget"
 HOME = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "runbudget"
-APP = HOME / "app"
-_STAGED = HOME / "app.new"
+# The files install puts in HOME: the helper, the next one until it replaces it, and the task's definition for as
+# long as schtasks reads it.
+_APP = "helper.pyz"
+_STAGED = "helper.pyz.new"
+_DEFINITION = "task.xml"
 _TRUSTED = {
     "S-1-5-18",  # SYSTEM
     "S-1-5-32-544",  # Administrators
@@ -50,11 +53,7 @@ _TRUSTED_INSTALL = (
     '& "C:\\Program Files\\uv-tools\\bin\\runbudget.exe" windows install --user USER'
 )
 
-_LAUNCHER = """import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent))
-from runbudget import _helper
+_LAUNCHER = """from runbudget import _helper
 
 _helper.main()
 """
@@ -110,12 +109,13 @@ def install(user):
         )
         return runbudget.UNCHECKED
     HOME.mkdir(exist_ok=True)
-    if _STAGED.exists():
-        shutil.rmtree(_STAGED)
+    app, staged = HOME / _APP, HOME / _STAGED
     try:
-        shutil.copytree(source, _STAGED / "runbudget", ignore=shutil.ignore_patterns("__pycache__"))
-        (_STAGED / "helper.py").write_text(_LAUNCHER)
-        unsafe = _writable(_STAGED)
+        with zipfile.ZipFile(staged, "w") as archive:
+            archive.writestr("__main__.py", _LAUNCHER)
+            for path in source.glob("*.py"):
+                archive.writestr(f"runbudget/{path.name}", path.read_bytes())
+        unsafe = _replaceable(staged) + _untrusted(staged, _WRITE)
         if unsafe:
             log(
                 "ERROR",
@@ -123,20 +123,17 @@ def install(user):
             )
             return runbudget.UNCHECKED
         _stop_helper()
-        if APP.exists():
-            shutil.rmtree(APP)
-        _STAGED.rename(APP)
+        staged.replace(app)
     finally:
-        if _STAGED.exists():
-            shutil.rmtree(_STAGED)
-    arguments = f'-I -B "{APP / "helper.py"}" --user {sid} --home "{HOME}"'
+        staged.unlink(missing_ok=True)
+    arguments = f'-I -B "{app}" --user {sid} --home "{HOME}"'
     task = _TASK.format(
         user=escape(user),
         python=escape(str(python)),
         arguments=escape(arguments, {'"': "&quot;"}),
         home=escape(str(HOME)),
     )
-    definition = HOME / "task.xml"
+    definition = HOME / _DEFINITION
     definition.write_bytes(task.encode("utf-16"))
     try:
         _schtasks("/Create", "/TN", TASK, "/XML", str(definition), "/F")
@@ -149,7 +146,7 @@ def install(user):
             log(
                 "ERROR",
                 f"runbudget windows install: the helper did not serve in {_READY_PATIENCE:g} s; see "
-                f"{HOME / 'helper.log'}",
+                f"{HOME / _helper.LOG}",
             )
             return runbudget.UNCHECKED
         time.sleep(0.2)
@@ -158,14 +155,21 @@ def install(user):
 
 
 def uninstall():
-    """Remove the helper, its task, its trace and its files, and return the exit code."""
+    """Remove the helper, its task, its trace and its files, and HOME unless it holds anything else, and return the
+    exit code."""
     if not w.IsUserAnAdmin():
         log("ERROR", "runbudget windows uninstall: run it as an administrator")
         return runbudget.UNCHECKED
     _stop_helper()
+    for name in (_APP, _STAGED, _DEFINITION, _helper.LOG):
+        (HOME / name).unlink(missing_ok=True)
+    kept = ""
     if HOME.exists():
-        shutil.rmtree(HOME)
-    log("INFO", "runbudget windows uninstall: the helper, its task and its files are gone")
+        if any(HOME.iterdir()):
+            kept = f"; {HOME} stays, for it holds other files"
+        else:
+            HOME.rmdir()
+    log("INFO", f"runbudget windows uninstall: the helper, its task and its files are gone{kept}")
     return 0
 
 

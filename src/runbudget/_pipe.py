@@ -38,8 +38,8 @@ PROBLEMS = {
     UNWATCHED: "the helper stopped watching the other kernel traces, so a profiler may have added its work",
     UNREAD: "the helper stopped reading the kernel trace",
 }
-# The problems that may have put work that was not the run's into its count, which then proves no breach.
-NOT_A_FLOOR = LOST | PROFILER | ERRORS | UNWATCHED
+# The problems after which a count proves no breach: it may hold work that was not the run's, or it stands still.
+NOT_A_FLOOR = LOST | PROFILER | ERRORS | UNWATCHED | UNREAD
 # How long the helper may take to answer: END waits for the trace to catch up with the run's end.
 ANSWER_PATIENCE = 60.0
 _BUSY_PATIENCE_MS = 5000

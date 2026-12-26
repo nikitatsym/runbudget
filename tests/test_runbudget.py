@@ -105,6 +105,22 @@ if mode == "nest":
     sys.exit(subprocess.run([sys.executable, *sys.argv[4:]]).returncode)
 """
 
+# Runs its arguments as a script of Python's in this console, and presses Ctrl-C there once the last of them, a
+# file, has text. A console started under one that ignores Ctrl-C ignores it too, until told otherwise.
+PRESSING = """
+import ctypes
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.SetConsoleCtrlHandler(None, False)
+held = subprocess.Popen([sys.executable, *sys.argv[1:]])
+out = Path(sys.argv[-1])
+while held.poll() is None and not (out.exists() and out.read_text()):
+    time.sleep(0.05)
+kernel32.SetConsoleCtrlHandler(None, True)
+if not kernel32.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0):
+    raise ctypes.WinError(ctypes.get_last_error())
+sys.exit(held.wait())
+"""
+
 REPORT = re.compile(
     r"(?:INFO|ERROR) (?P<name>.+?)(?:: | exited with \d+ after | broke its budget: )(?P<used>[\d_]+) instructions on "
 )
@@ -247,13 +263,13 @@ class DecisionTest(unittest.TestCase):
         self.assertIn("INFO job exited with 3 after 1_000_000_000 instructions", report)
         self.assertNotIn("was", report)
 
-    def test_a_wall_limit_holds_under_a_measure_too(self):
-        for measuring in (None, runbudget._token()):
+    def test_a_wall_limit_holds_under_a_measure_too_and_for_a_run_over_before_the_first_look(self):
+        for measuring, looks in itertools.product((None, runbudget._token()), (1000, 0)):
             with (
-                self.subTest(measuring),
+                self.subTest(measuring=measuring, looks=looks),
                 self.assertRaisesRegex(runbudget.BudgetExceeded, r"^job broke its wall limit of 0\.001 s"),
             ):
-                tree = FakeTree(Count(5, None), looks=1000)
+                tree = FakeTree(Count(5, None), looks=looks)
                 tree.start = lambda command, cwd, env: time.sleep(0.002)
                 self.supervise(tree, measuring, budget=ROOMY, wall_seconds=0.001)
 
@@ -267,6 +283,13 @@ class DecisionTest(unittest.TestCase):
         ):
             with self.subTest(case), self.assertRaisesRegex(error, message):
                 self.supervise(tree, limit={KEY: limit})
+
+    def test_a_run_whose_count_is_lost_is_stopped_at_once_and_one_not_counted_yet_goes_on(self):
+        lost = FakeTree(Count(5, "garbled", False), looks=1000)
+        with self.assertRaisesRegex(runbudget.Unchecked, "^job: garbled, so the run was stopped unchecked$"):
+            self.supervise(lost, limit={KEY: G})
+        self.assertEqual(lost.looks, 999)
+        self.supervise(FakeTree(Count(0, "nothing yet"), Count(5, None), looks=3), limit={KEY: G})
 
     def test_a_count_is_read_every_tenth_of_a_second_at_least_however_far_the_limit(self):
         clock, reads = [0.0], [0.0]
@@ -384,6 +407,7 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("ERROR runbudget counts instructions on x86_64 and arm64", stderr.getvalue())
 
 
+# test-skip: perf_event_open is Linux's
 @unittest.skipUnless(sys.platform == "linux", "perf_event_open is Linux's")
 class LinuxTest(Scratch):
     """What Linux's counters read, and the runs it refuses before they start."""
@@ -436,7 +460,53 @@ class LinuxTest(Scratch):
         self.assert_refused(f"has children already ({child.pid})")
         self.assertTrue(alive(child.pid))
 
+    def test_a_process_that_ignores_sigchld_is_refused_before_the_run_starts_and_goes_on_ignoring_it(self):
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        self.assert_refused("ignores SIGCHLD")
+        self.assertEqual(signal.getsignal(signal.SIGCHLD), signal.SIG_IGN)
 
+    def test_an_exit_code_that_a_sigchld_handler_took_fails_the_run(self):
+        previous = signal.signal(signal.SIGCHLD, lambda number, frame: os.waitpid(-1, 0))
+        self.addCleanup(signal.signal, signal.SIGCHLD, previous)
+        uncounted = mock.patch.object(
+            runbudget._platform, "_instruction_counter", lambda: os.open(os.devnull, os.O_RDONLY)
+        )
+        with uncounted, self.assertRaisesRegex(runbudget.Unchecked, "took the command's exit code"):
+            runbudget.run(["sh", "-c", "sleep .05; exit 17"], ROOMY)
+
+    def test_a_sigchld_handler_that_comes_once_the_exit_code_was_read_does_not_change_it(self):
+        def read(frame, event, function):
+            if event == "c_return" and function.__name__.startswith("wait"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+
+        def reap(number, frame):
+            if runbudget._platform._children(os.getpid()):
+                os.waitpid(-1, os.WNOHANG)
+
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.signal(signal.SIGCHLD, reap))
+        self.addCleanup(
+            signal.pthread_sigmask,
+            signal.SIG_SETMASK,
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD}),
+        )
+        tree = runbudget._platform.Tree()
+        self.addCleanup(tree.close)
+        with mock.patch.object(runbudget._platform, "_instruction_counter", return_value=None):
+            tree.start(["sh", "-c", "exit 17"], None, os.environ)
+        self.addCleanup(sys.setprofile, None)
+        sys.setprofile(read)
+        self.assertTrue(tree.wait(PATIENCE))
+        self.assertEqual(tree.returncode, 17)
+
+    def test_a_run_that_left_nothing_is_over_without_a_wait(self):
+        tree = runbudget._platform.Tree()
+        self.addCleanup(tree.close)
+        with mock.patch.object(runbudget._platform.time, "sleep") as sleep:
+            tree.kill()
+        sleep.assert_not_called()
+
+
+# test-skip: launchd jobs are macOS's
 @unittest.skipUnless(sys.platform == "darwin", "launchd jobs are macOS's")
 class MacTest(Scratch):
     def labels(self):
@@ -484,6 +554,7 @@ class MacTest(Scratch):
             self.assertEqual(tree.instructions(), Count(6 + 20, None))
 
 
+# test-skip: this machine counts no instructions; UncountedTest checks that runs fail
 @unittest.skipIf(UNCOUNTED, "this machine counts no instructions; UncountedTest checks that runs fail")
 class BudgetTest(Scratch):
     """Real processes held to real counts."""
@@ -527,8 +598,10 @@ class BudgetTest(Scratch):
             "    print(subprocess.Popen([sys.executable, '-c', 'while True: pass'], stdout=subprocess.DEVNULL, "
             "stderr=subprocess.DEVNULL).pid)"
         )
-        burners = list(map(int, self.python("-c", spawning, os.cpu_count()).stdout.split()))
+        spawner = self.python("-c", spawning, os.cpu_count())
+        burners = list(map(int, spawner.stdout.split()))
         try:
+            self.assertEqual((spawner.returncode, len(burners)), (0, os.cpu_count()), spawner.stderr)
             crowded = self.count(work)
             self.assertTrue(all(map(alive, burners)))
         finally:
@@ -575,18 +648,37 @@ class BudgetTest(Scratch):
             killed = self.python(script, 1000 * G, "die", "-")
             self.assertEqual(killed.returncode, 128 + signal.SIGKILL, killed.stderr)
 
-    @unittest.skipIf(WINDOWS, "a test cannot press Ctrl-C in a Windows console")
+    def test_a_script_gone_when_hold_starts_it_again_fails_and_one_in_a_file_may_be_the_input_too(self):
+        body = f"import runbudget\nrunbudget.hold(limit={ROOMY})\nprint('ran')\n"
+        for arguments, reason in (
+            ([], "which cannot be read twice"),
+            (["-"], "which cannot be read twice"),
+            (["-c", "import sys; exec(sys.stdin.read())"], "before it reached hold()"),
+        ):
+            with self.subTest(arguments):
+                held = self.python(*arguments, input=body)
+                self.assertEqual((held.returncode, held.stdout), (runbudget.UNCHECKED, ""), held.stderr)
+                self.assertIn(reason, held.stderr)
+        script = self.script("held.py", body)
+        with script.open() as itself:
+            held = self.python(script, stdin=itself)
+        self.assertEqual((held.returncode, held.stdout), (0, "ran\n"), held.stderr)
+
     def test_ctrl_c_kills_the_run_with_everything_below_it(self):
-        script = self.script("held.py", HELD)
+        command = [str(self.script("held.py", HELD)), str(1000 * G), "hang", str(self.out)]
+        options = {}
+        if WINDOWS:
+            # Ctrl-C reaches every process of a console, these tests as well, so the run gets a console of its own.
+            command.insert(0, str(self.script("pressing.py", PRESSING)))
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
         supervisor = subprocess.Popen(
-            [sys.executable, str(script), str(1000 * G), "hang", str(self.out)],
-            stderr=subprocess.PIPE,
-            text=True,
+            [sys.executable, *command], stderr=subprocess.PIPE, text=True, **options
         )
-        deadline = time.monotonic() + 60
-        while not (self.out.exists() and self.out.read_text()) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        supervisor.send_signal(signal.SIGINT)
+        if not WINDOWS:
+            deadline = time.monotonic() + 60
+            while not (self.out.exists() and self.out.read_text()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            supervisor.send_signal(signal.SIGINT)
         _, stderr = supervisor.communicate(timeout=PATIENCE)
         self.assertEqual(supervisor.returncode, 128 + signal.SIGINT, stderr)
         self.assert_dead(self.out)
@@ -628,6 +720,7 @@ class BudgetTest(Scratch):
             self.assertEqual(done.returncode, code, done.stderr)
 
 
+# test-skip: this machine counts instructions; BudgetTest holds runs to budgets
 @unittest.skipUnless(UNCOUNTED, "this machine counts instructions; BudgetTest holds runs to budgets")
 class UncountedTest(Scratch):
     """Where instructions cannot be counted, every way into runbudget fails before the command, saying why."""

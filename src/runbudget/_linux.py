@@ -61,6 +61,11 @@ class Tree:
     """The processes of one run: the command and every process below this one it led to."""
 
     def __init__(self):
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            raise runbudget.Unchecked(
+                "this process ignores SIGCHLD, by its own choice or its parent's, so the kernel would throw away the "
+                "command's exit code: give the signal its default action first, as `env --default-signal=CHLD` does"
+            )
         self._me = os.getpid()
         own = f"/proc/{self._me}/task/{threading.get_native_id()}/children"
         if not os.path.exists(own):
@@ -118,7 +123,15 @@ class Tree:
         """Whether the command exits within `timeout` seconds."""
         if not self._exit.poll(timeout * 1000):
             return False
-        self.child.wait()
+        try:
+            # Not Popen.wait(), which gives 0 for an exit code that something else took.
+            _, status = os.waitpid(self.child.pid, 0)
+        except ChildProcessError as error:
+            raise runbudget.Unchecked(
+                "something else in this process, such as a SIGCHLD handler that waits for every child, took the "
+                "command's exit code"
+            ) from error
+        self.child.returncode = os.waitstatus_to_exitcode(status)
         return True
 
     def instructions(self):
@@ -145,16 +158,19 @@ class Tree:
         reap them, and return the CPU seconds the run used."""
         term_until = time.monotonic() + runbudget.GRACE
         sent = set()
-        empty = 0
+        empty = False
         while True:
             if self.child is not None:
                 self.child.poll()
             processes = self._walk()
-            # A walk may miss a child while one of its siblings exits (proc_tid_children(5)), so only a second
-            # empty one shows that none is left.
-            empty = 0 if processes else empty + 1
-            if empty == 2:
-                return _reaped_cpu() - self._reaped
+            if not processes:
+                # A walk may miss a child while one of its siblings exits (proc_tid_children(5)), so only a second
+                # empty one shows that none is left.
+                if empty:
+                    return _reaped_cpu() - self._reaped
+                empty = True
+                continue
+            empty = False
             now = time.monotonic()
             if now > term_until + _SIGKILL_PATIENCE:
                 raise RuntimeError(

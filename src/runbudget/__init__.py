@@ -11,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -38,7 +39,8 @@ GRACE = 2.0
 BROKE = 124
 UNCHECKED = 125
 # Each names a process that must still run, as _token() gives it: the supervisor of a held script, which the
-# script takes out of its environment, and `runbudget measure`, for every run below it.
+# script takes out of its environment, and `runbudget measure`, for every run below it. HELD goes on with "@" and
+# the file the script removes to tell its supervisor that it reached hold().
 HELD = "RUNBUDGET_HELD"
 MEASURE = "RUNBUDGET_MEASURE"
 SHOWN_PROCESSES = 12
@@ -90,7 +92,8 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=
     the run's supervisor and starts the script again, from the top, as its child, where hold() returns. The child's
     standard input is the null device; SIGTERM (CTRL_BREAK on Windows) raises SystemExit in it, so `finally` blocks
     get GRACE seconds before the kill. The supervisor reports on standard error and exits with the child's exit code
-    (128 + N when signal N killed it), BROKE past the budget, or UNCHECKED when the run could not be checked.
+    (128 + N when signal N killed it), BROKE past the budget, or UNCHECKED when the run could not be checked, as
+    when the script came through standard input and so cannot start again.
     """
     global _held
     if _held:
@@ -99,17 +102,7 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=
     budget = _Budget(budget, limit, percent, extra, wall_seconds)
     supervisor = os.environ.pop(HELD, None)
     if supervisor is None:
-        sys.exit(
-            _exit_code(
-                lambda: _supervise(
-                    [sys.executable, *sys.orig_argv[1:]],
-                    budget,
-                    name=" ".join([Path(sys.argv[0]).name, *sys.argv[1:]]),
-                    env={**os.environ, HELD: _token()},
-                    stops=_STOPS,
-                )
-            )
-        )
+        sys.exit(_exit_code(lambda: _start_again(budget)))
     code = _exit_code(lambda: _go_on(supervisor))
     if code:
         sys.exit(code)
@@ -134,8 +127,9 @@ def run(
     The command runs in `cwd` with `env`, by default this process's, and the null device as its standard input. What
     it leaves running when it exits is killed. BudgetExceeded says what a run went past, Unchecked why it could not
     be checked; both and the report on standard error call it `name`, by default its command line. Call it from the
-    main thread. On Linux this process must have no other children and start none meanwhile: it adopts every process
-    orphaned below it. Runs side by side go through separate processes, such as the `runbudget` command.
+    main thread. On Linux this process must not ignore SIGCHLD, and must have no other children and start none
+    meanwhile: it adopts every process orphaned below it. Runs side by side go through separate processes, such as
+    the `runbudget` command.
     """
     code, breach = _supervise(
         command,
@@ -241,9 +235,41 @@ def _check_live(variable, token):
         )
 
 
+def _start_again(budget):
+    """Supervise this script, started again from the top, and return its exit code and breach as _supervise() does."""
+    # Started again, Python would take Windows' null device for a terminal and wait there for a program forever.
+    if sys.argv[0] in ("", "-"):
+        raise Unchecked(
+            "hold() starts its script again from the top, and this one came through standard input, which cannot be "
+            "read twice: put it in a file, or pass it to `python -c`"
+        )
+    name = " ".join([Path(sys.argv[0]).name, *sys.argv[1:]])
+    descriptor, unreached = tempfile.mkstemp(prefix="runbudget-held-")
+    os.close(descriptor)
+    try:
+        code, breach = _supervise(
+            [sys.executable, *sys.orig_argv[1:]],
+            budget,
+            name=name,
+            env={**os.environ, HELD: f"{_token()}@{unreached}"},
+            stops=_STOPS,
+        )
+        if code == 0 and breach is None and os.path.exists(unreached):
+            raise Unchecked(
+                f"{name}: hold() started the script again, from the top and with empty standard input, and it exited "
+                "before it reached hold(), so its work was not done. A script that comes through standard input goes "
+                "in a file, or to `python -c`"
+            )
+        return code, breach
+    finally:
+        Path(unreached).unlink(missing_ok=True)
+
+
 def _go_on(supervisor):
-    """The exit code and breach, 0 and None, of a script that goes on under the supervisor its token names."""
-    _check_live(HELD, supervisor)
+    """The exit code and breach, 0 and None, of a script that goes on under `supervisor`, the value of HELD."""
+    token, _, unreached = supervisor.partition("@")
+    _check_live(HELD, token)
+    Path(unreached).unlink(missing_ok=True)
     return 0, None
 
 
@@ -290,12 +316,13 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
         end = "exited" if stopped is None else "was stopped"
         advice = budget.advice(key)
         return tree.returncode, f"{name} broke its budget: {spent} when it {end}, {took}. {advice}{running}"
-    if stopped is not None and budget.wall_seconds is not None and wall >= budget.wall_seconds:
+    if budget.wall_seconds is not None and wall >= budget.wall_seconds:
         return tree.returncode, (
             f"{name} broke its wall limit of {budget.wall_seconds:g} s: {spent}, {took}.{running}"
         )
     if count.problem:
-        raise Unchecked(f"{name}: {count.problem}, so the run is not checked")
+        end = "is not checked" if stopped is None else "was stopped unchecked"
+        raise Unchecked(f"{name}: {count.problem}, so the run {end}")
     if tree.returncode:
         log("INFO", f"{name} exited with {_status(tree.returncode)} after {spent}; {took}")
     else:
@@ -305,10 +332,11 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
 
 def _watch(tree, limit, wall_seconds, started):
     """Wait until the command exits and return None, or until the run is past `limit` instructions or
-    `wall_seconds`, None being no limit, and return the processes running then."""
+    `wall_seconds`, None being no limit, or its count is lost for good, and return the processes running then."""
     while not tree.wait(READ_STEP):
         late = wall_seconds is not None and time.monotonic() - started >= wall_seconds
-        if _past(tree.instructions(), limit) or late:
+        count = tree.instructions()
+        if _past(count, limit) or not count.floor or late:
             return tree.running()
     return None
 

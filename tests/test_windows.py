@@ -1,18 +1,21 @@
-"""What the helper makes of the Windows kernel trace's events, and what the supervisor makes of its answers."""
+"""What the helper makes of the Windows kernel trace's events, what the supervisor makes of its answers, and what
+uninstalling the helper removes."""
 
 import contextlib
 import ctypes
 import io
 import os
 import struct
+import tempfile
 import unittest
 import uuid
+from pathlib import Path
 from unittest import mock
 
 import runbudget
 
 if os.name == "nt":
-    from runbudget import _helper, _pipe
+    from runbudget import _helper, _install, _pipe
 
 
 class Records:
@@ -60,7 +63,8 @@ class Records:
         )
 
 
-@unittest.skipUnless(os.name == "nt", "the kernel trace is Windows'")
+# test-skip: the trace consumer and helper installer use Windows APIs
+@unittest.skipUnless(os.name == "nt", "the trace consumer and helper installer use Windows APIs")
 class WindowsTraceTest(unittest.TestCase):
     def setUp(self):
         self.events = _helper.Events(2)
@@ -154,11 +158,11 @@ class WindowsTraceTest(unittest.TestCase):
                 ),
             )
 
-    def test_a_count_that_may_hold_work_not_the_runs_is_no_floor(self):
+    def test_a_count_that_may_hold_work_not_the_runs_or_grows_no_more_can_prove_no_breach(self):
         tree = runbudget._platform.Tree()
         for bits, failures, floor in (
             (_pipe.LATE, "", True),
-            (_pipe.UNREAD, "", True),
+            (_pipe.UNREAD, "", False),
             (_pipe.LOST | _pipe.PROFILER, "", False),
             (_pipe.UNWATCHED, "", False),
             (_pipe.ERRORS, "2 x struct.error", False),
@@ -168,6 +172,14 @@ class WindowsTraceTest(unittest.TestCase):
                 value, problem, counted_floor = tree.instructions()
                 self.assertEqual(counted_floor, floor)
         self.assertEqual(problem, "the helper failed to read events (2 x struct.error)")
+
+    def test_the_end_of_a_run_waits_for_no_events_once_their_reader_has_ended(self):
+        reader = mock.Mock(clock=[0], **{"thread.is_alive.return_value": False})
+        with (
+            mock.patch.object(_helper, "_visit_processors"),
+            mock.patch.object(_helper.time, "sleep", side_effect=AssertionError("waited")),
+        ):
+            self.assertFalse(_helper._Reader.barrier(reader, 1))
 
     def test_an_intel_processor_with_two_kinds_of_core_is_refused_before_the_helper_is_asked(self):
         tree = runbudget._platform.Tree()
@@ -179,6 +191,23 @@ class WindowsTraceTest(unittest.TestCase):
         ):
             tree.start(["true"], None, {})
         connection.assert_not_called()
+
+    def test_uninstall_removes_the_helpers_files_and_nothing_else(self):
+        for others in ([], ["app", "app.new", "notes.txt"]):
+            with self.subTest(others), tempfile.TemporaryDirectory() as scratch:
+                home = Path(scratch, "runbudget")
+                home.mkdir()
+                for name in ["helper.pyz", "helper.log", *others]:
+                    (home / name).touch()
+                with (
+                    mock.patch.object(_install, "HOME", home),
+                    mock.patch.object(_install, "_stop_helper"),
+                    mock.patch.object(_install.w, "IsUserAnAdmin", return_value=True),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    _install.uninstall()
+                left = sorted(path.name for path in home.iterdir()) if home.exists() else None
+                self.assertEqual(left, others or None)
 
 
 if __name__ == "__main__":

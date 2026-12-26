@@ -1,4 +1,4 @@
-"""runbudget's helper on Windows: `python -I -B helper.py --user SID --home DIRECTORY`, from a scheduled task that
+"""runbudget's helper on Windows: `python -I -B helper.pyz --user SID --home DIRECTORY`, from a scheduled task that
 runs as SYSTEM.
 
 It serves the pipe \\\\.\\pipe\\runbudget to the account SID alone, and while that account has runs on, keeps a
@@ -29,7 +29,8 @@ from runbudget._common import log, write_json
 SESSION = "runbudget"
 # The GUID of the helper's trace, which tells it from another program's trace of the same name.
 SESSION_GUID = uuid.UUID("8d3a7f52-6c1e-4b9a-9e47-2f5d0c8b1a63")
-# The file in the helper's directory that says which process serves the pipe.
+# The files the helper keeps in its directory: its log, and the one that says which process serves the pipe.
+LOG = "helper.log"
 SERVING = "serving.json"
 # Thread and Process events of the kernel trace, by the first 8 bytes of their provider GUIDs, and the event a
 # real-time consumer gets for every buffer the kernel dropped.
@@ -80,7 +81,7 @@ def main(argv=None):
     parser.add_argument("--user", required=True, help="the SID of the account whose runs it counts")
     parser.add_argument("--home", required=True, type=Path, help="the helper's directory, for its log")
     args = parser.parse_args(argv)
-    sys.stderr = open(args.home / "helper.log", "a", encoding="utf-8", buffering=1)
+    sys.stderr = open(args.home / LOG, "a", encoding="utf-8", buffering=1)
     w.check(w.SetPriorityClass(w.GetCurrentProcess(), w.HIGH_PRIORITY_CLASS), "SetPriorityClass")
     # A helper that was killed leaves its trace running with no one to read it.
     stop_trace()
@@ -602,13 +603,13 @@ class _Reader(Events):
 
     def barrier(self, moment):
         """Whether every processor delivers an event stamped after `moment` in time: a thread visits each, then
-        the trace flushes on its timer."""
+        the trace flushes on its timer. None comes once the reading thread has ended."""
         visitor = threading.Thread(target=_visit_processors)
         visitor.start()
         visitor.join()
         deadline = time.monotonic() + _BARRIER_PATIENCE
         while min(self.clock) < moment:
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline or not self.thread.is_alive():
                 return False
             time.sleep(0.002)
         return True
