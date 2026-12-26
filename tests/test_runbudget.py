@@ -105,20 +105,41 @@ if mode == "nest":
     sys.exit(subprocess.run([sys.executable, *sys.argv[4:]]).returncode)
 """
 
-# Runs its arguments as a script of Python's in this console, and presses Ctrl-C there once the last of them, a
-# file, has text. A console started under one that ignores Ctrl-C ignores it too, until told otherwise.
+# Runs its arguments as a script of Python's in this console, presses Ctrl-C there once the last of them, a file,
+# names the run's processes, and exits with the script's exit code, or saying which of them outlived it. Its job
+# kills all that is left when it ends.
 PRESSING = """
 import ctypes
+from ctypes import wintypes as wt
+from runbudget import _platform, _win32 as w
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.SetConsoleCtrlHandler(None, False)
+job = w.check(w.CreateJobObjectW(None, None), "CreateJobObjectW")
+limits = w.JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+limits.BasicLimitInformation.LimitFlags = w.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+w.check(
+    w.SetInformationJobObject(
+        job, w.JobObjectExtendedLimitInformation, ctypes.byref(limits), ctypes.sizeof(limits)
+    ),
+    "SetInformationJobObject",
+)
+w.check(
+    kernel32.AssignProcessToJobObject(wt.HANDLE(job), wt.HANDLE(w.GetCurrentProcess())),
+    "AssignProcessToJobObject",
+)
+# A console started under one that ignores Ctrl-C ignores it too, until told otherwise.
+w.check(kernel32.SetConsoleCtrlHandler(None, False), "SetConsoleCtrlHandler")
 held = subprocess.Popen([sys.executable, *sys.argv[1:]])
 out = Path(sys.argv[-1])
 while held.poll() is None and not (out.exists() and out.read_text()):
     time.sleep(0.05)
-kernel32.SetConsoleCtrlHandler(None, True)
-if not kernel32.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0):
-    raise ctypes.WinError(ctypes.get_last_error())
-sys.exit(held.wait())
+pids = list(map(int, out.read_text().split()))
+if len(pids) != 2 or held.poll() is not None or not all(map(_platform.started, pids)):
+    sys.exit("the run was over before Ctrl-C")
+w.check(kernel32.SetConsoleCtrlHandler(None, True), "SetConsoleCtrlHandler")
+w.check(kernel32.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0), "GenerateConsoleCtrlEvent")
+code = held.wait()
+survivors = [pid for pid in pids if _platform.started(pid)]
+sys.exit(f"outlived Ctrl-C: {survivors}" if survivors else code)
 """
 
 REPORT = re.compile(
@@ -674,6 +695,7 @@ class BudgetTest(Scratch):
         supervisor = subprocess.Popen(
             [sys.executable, *command], stderr=subprocess.PIPE, text=True, **options
         )
+        self.addCleanup(supervisor.kill)
         if not WINDOWS:
             deadline = time.monotonic() + 60
             while not (self.out.exists() and self.out.read_text()) and time.monotonic() < deadline:
