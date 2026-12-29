@@ -12,7 +12,8 @@ runbudget windows install --user USER
 runbudget windows uninstall
     Remove it; as an administrator.
 
-Reports go to standard error. The exit code is COMMAND's, 124 past the budget, 125 when the run could not be checked.
+Reports go to standard error. The exit code is COMMAND's, 124 past the budget, 125 when the run could not be checked,
+126 when COMMAND cannot be started, 127 when it is not found.
 """
 
 import argparse
@@ -21,6 +22,7 @@ import re
 import sys
 
 import runbudget
+from runbudget._common import log
 
 if sys.platform == "win32":
     from runbudget import _install
@@ -47,8 +49,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         budget = runbudget._Budget(
-            args.budget and dict(args.budget),
-            args.limit and dict(args.limit),
+            _numbers(args.budget),
+            _numbers(args.limit),
             args.percent,
             args.extra,
         )
@@ -64,13 +66,33 @@ def _measure(command):
 
 
 def _supervise(command, budget):
-    return runbudget._supervise(
-        command,
-        budget,
-        name=runbudget._line(command),
-        env=os.environ,
-        stops=runbudget._STOPS,
-    )
+    try:
+        return runbudget._supervise(
+            command,
+            budget,
+            name=runbudget._line(command),
+            env=os.environ,
+            stops=runbudget._STOPS,
+        )
+    except OSError as error:
+        # An error about anything but the command is a failure of runbudget's own.
+        if error.filename != command[0]:
+            raise
+        log("ERROR", f"{command[0]} cannot be started: {error.strerror}")
+        missing = isinstance(error, FileNotFoundError)
+        raise SystemExit(runbudget.NOT_FOUND if missing else runbudget.NOT_STARTED) from error
+
+
+def _numbers(given):
+    """The numbers of an option given once for each platform, or None when it was not given."""
+    if given is None:
+        return None
+    numbers = {}
+    for key, number in given:
+        if key in numbers:
+            raise ValueError(f"{key} is given twice, as {numbers[key]:_} and as {number:_}")
+        numbers[key] = number
+    return numbers
 
 
 def _number(text):

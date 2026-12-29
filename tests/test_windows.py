@@ -1,5 +1,5 @@
-"""What the helper makes of the Windows kernel trace's events, what the supervisor makes of its answers, and what
-uninstalling the helper removes."""
+"""What the helper makes of the Windows kernel trace's events, what the supervisor makes of its answers, which
+commands it refuses, and what uninstalling the helper removes."""
 
 import contextlib
 import ctypes
@@ -191,6 +191,63 @@ class WindowsTraceTest(unittest.TestCase):
         ):
             tree.start(["true"], None, {})
         connection.assert_not_called()
+
+    def refusal(self, command, directory, **env):
+        """Why run() cannot start `command`, with an argument that cmd would change and `directory` as its PATH."""
+        with mock.patch.object(_pipe, "Connection"), self.assertRaises(OSError) as caught:
+            runbudget.run(
+                [command, "%PATH%"],
+                {runbudget.platform_key(): 1},
+                cwd=directory.parent,
+                env={**os.environ, "PATH": str(directory), **env},
+            )
+        return str(caught.exception)
+
+    def test_a_batch_file_is_refused_before_it_runs_however_the_command_names_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch, "some tools")
+            tools.mkdir()
+            (tools / "tool.cmd").write_text("@echo ran>ran\n")
+            for command in (
+                "tool",
+                "tool.CMD",
+                "some tools/tool",
+                "some tools/tool.cmd",
+                str(tools / "tool.cmd"),
+                str(tools / "tool.cmd. "),
+            ):
+                with self.subTest(command):
+                    reason = self.refusal(command, tools)
+                    self.assertIn(f"is a batch file, {tools / 'tool.cmd'},".lower(), reason.lower())
+                    self.assertIn("put `cmd /c` in front of", reason)
+            self.assertEqual(os.listdir(scratch), ["some tools"])
+
+    def test_a_name_without_its_extension_means_the_file_that_the_runs_own_pathext_puts_first(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch, "tools")
+            tools.mkdir()
+            for name in ("tool.bat", "tool.cmd", "tool.exe"):
+                (tools / name).touch()
+            for order, first in ((".CMD;.BAT;.EXE", "tool.CMD"), (".BAT;.CMD;.EXE", "tool.BAT")):
+                with self.subTest(order):
+                    self.assertIn(str(tools / first), self.refusal("tool", tools, PATHEXT=order))
+
+    def test_a_name_given_with_its_extension_is_that_file_and_any_other_gets_one_of_pathext(self):
+        for name, files, pathext, found in (
+            ("show.cmd", ["show.cmd", "show.cmd.exe"], ".EXE", "show.cmd"),
+            ("show.cmd", ["show.cmd"], ".EXE", "show.cmd"),
+            ("npm", ["npm", "npm.cmd"], ".EXE;.CMD", "npm.cmd"),
+            ("tool3.13", ["tool3.13.cmd"], ".EXE;.CMD", "tool3.13.cmd"),
+        ):
+            with tempfile.TemporaryDirectory() as scratch:
+                tools = Path(scratch, "tools")
+                tools.mkdir()
+                for file in files:
+                    (tools / file).touch()
+                for command in (name, f"tools/{name}", str(tools / name)):
+                    with self.subTest(command=command, files=files):
+                        reason = self.refusal(command, tools, PATHEXT=pathext)
+                        self.assertIn(f"is a batch file, {tools / found},".lower(), reason.lower())
 
     def test_uninstall_removes_the_helpers_files_and_nothing_else(self):
         for others in ([], ["app", "app.new", "notes.txt"]):

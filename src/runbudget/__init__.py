@@ -38,6 +38,9 @@ GRACE = 2.0
 # Exit codes of hold() and the command line: a run past its budget, and one that could not be checked.
 BROKE = 124
 UNCHECKED = 125
+# Those of the command line alone, as a shell has them: a command that cannot be started, and one not found.
+NOT_STARTED = 126
+NOT_FOUND = 127
 # Each names a process that must still run, as _token() gives it: the supervisor of a held script, which the
 # script takes out of its environment, and `runbudget measure`, for every run below it. HELD goes on with "@" and
 # the file the script removes to tell its supervisor that it reached hold().
@@ -113,7 +116,9 @@ def run(command, budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, name=
     """Run `command` held to a number of instructions, given as to hold(), and return its exit code as
     subprocess.Popen.returncode gives it.
 
-    The command runs in `cwd` with `env`, by default this process's, and the null device as its standard input. What
+    The command runs in `cwd` with `env`, by default this process's, and the null device as its standard input. It
+    is looked for in the PATH of `env`, or from `cwd` when it is a relative path. OSError says why it could not be
+    started: FileNotFoundError when it was not found, and on Windows a batch file starts only through `cmd /c`. What
     it leaves running when it exits is killed. BudgetExceeded says what a run went past, Unchecked why it could not
     be checked; both and the report on standard error call it `name`, by default its command line. Call it from the
     main thread. On Linux this process must not ignore SIGCHLD, and must have no other children and start none

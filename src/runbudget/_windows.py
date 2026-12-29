@@ -7,6 +7,8 @@ whatever is left when it closes, has the helper find it, and only then lets it r
 """
 
 import ctypes
+import errno
+import os
 import struct
 import subprocess
 import sysconfig
@@ -25,6 +27,9 @@ _LISTED = 4096
 _MACHINES = {w.IMAGE_FILE_MACHINE_ARM64: "arm64", w.IMAGE_FILE_MACHINE_AMD64: "x86_64"}
 _PYTHONS = {"win-arm64": "arm64", "win-amd64": "x86_64", "win32": "x86"}
 _PROCESSOR = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+# The extensions a command's name may leave out, where the command's environment has no PATHEXT.
+_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+_BATCH = (".bat", ".cmd")
 
 
 def emulated_on():
@@ -224,6 +229,42 @@ def _vendor():
         return winreg.QueryValueEx(key, "VendorIdentifier")[0]
 
 
+def _program(command, cwd, env):
+    """The file `command` names, found as on the other systems: a name alone in the PATH of `env`, a relative path
+    from `cwd`, either without its extension if the PATHEXT of `env` has it; in one directory a file of exactly the
+    name given comes first, if that has an extension. OSError when what is found is a batch file.
+    Windows itself would look first beside the program of this process, which in a virtual environment is the
+    Python the environment was made from, and would start a relative path from this process's directory."""
+    variables = {name.upper(): value for name, value in env.items()}
+    extensions = [
+        extension for extension in (variables.get("PATHEXT") or _PATHEXT).split(os.pathsep) if extension
+    ]
+    names = [command + extension for extension in extensions]
+    by_path = os.path.dirname(command)
+    if os.path.splitext(command)[1]:
+        names.insert(0, command)
+    elif by_path:
+        # Last: beside npm.cmd lies npm, a shell script Windows cannot start.
+        names.append(command)
+    directories = [""] if by_path else filter(None, variables.get("PATH", "").split(os.pathsep))
+    for directory in directories:
+        for name in names:
+            # abspath() drops the dots and spaces at a name's end, as Windows does when it opens the file.
+            path = os.path.abspath(os.path.join(cwd or "", directory, name))
+            if not os.path.isfile(path):
+                continue
+            if path.lower().endswith(_BATCH):
+                raise OSError(
+                    errno.ENOEXEC,
+                    f"it is a batch file, {path}, which Windows runs through cmd, and cmd reads the arguments by "
+                    "rules of its own: %NAME% becomes a variable's value, & starts another command. To run it that "
+                    "way, put `cmd /c` in front of the same command",
+                    command,
+                )
+            return path
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command)
+
+
 def _create_suspended(command, cwd, env, job):
     """Create `command` suspended, inside the job object `job` from the start, in a process group of its own, with
     the null device as its standard input and this process's standard output and error, which alone it
@@ -287,10 +328,12 @@ def _create_suspended(command, cwd, env, job):
             block = "".join(
                 f"{name}={value}\0" for name, value in sorted(env.items(), key=lambda item: item[0].upper())
             )
+            name = str(command[0])
+            program = _program(name, cwd, env)
             line = subprocess.list2cmdline([str(part) for part in command])
             info = w.PROCESS_INFORMATION()
             created = w.CreateProcessW(
-                None,
+                program,
                 ctypes.create_unicode_buffer(line),
                 None,
                 None,
@@ -305,7 +348,8 @@ def _create_suspended(command, cwd, env, job):
                 ctypes.byref(info),
             )
             if not created:
-                raise w.error(f"CreateProcessW({line})")
+                number = ctypes.get_last_error()
+                raise OSError(None, ctypes.FormatError(number).strip(), name, number)
             return info
         finally:
             w.DeleteProcThreadAttributeList(attributes)

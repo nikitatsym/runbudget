@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+import venv
 from pathlib import Path
 from unittest import mock
 
@@ -397,6 +398,8 @@ class CommandLineTest(unittest.TestCase):
         for options in (
             [],
             [*budget, *limit],
+            [*budget, *budget],
+            [*limit, "--limit", "another-platform=5", "--limit", f"{KEY}=2_000"],
             ["--budget", "1000"],
             ["--budget", f"{KEY}=0"],
             [*budget, "--percent", "-1"],
@@ -630,6 +633,41 @@ class BudgetTest(Scratch):
     def test_a_command_that_cannot_start_fails_for_that_reason(self):
         with self.assertRaises(OSError):
             runbudget.run([str(self.scratch / "no such command")], ROOMY)
+
+    def test_the_command_line_names_a_command_not_found_or_not_started_in_one_line_and_exits_as_a_shell(self):
+        text = self.scratch / "notes.txt"
+        text.write_text("not a program\n")
+        for command, code in (("no-such-command", 127), (self.scratch / "no such file", 127), (text, 126)):
+            for options in (["measure"], ["--budget", f"{KEY}={G}"]):
+                with self.subTest(command=command, options=options):
+                    done = self.python("-m", "runbudget", *options, "--", command)
+                    self.assertEqual((done.returncode, done.stdout), (code, ""), done.stderr)
+                    line = rf"^\S+ ERROR {re.escape(str(command))} cannot be started: .+\n\Z"
+                    self.assertRegex(done.stderr, line)
+
+    def test_a_command_is_found_in_the_path_of_its_environment_or_from_its_directory_and_nowhere_else(self):
+        home = self.scratch / "an environment"
+        venv.create(home, symlinks=not WINDOWS)
+        programs = Path(home.name, "Scripts" if WINDOWS else "bin")
+        code = f"import sys; open({str(self.out)!r}, 'w').write(sys.prefix)"
+
+        def run(command, path):
+            env = {**os.environ, "PATH": str(path)}
+            with contextlib.redirect_stderr(io.StringIO()):
+                runbudget.run([str(command), "-c", code], ROOMY, cwd=self.scratch, env=env)
+
+        for command, path in (
+            ("python", self.scratch / programs),
+            (programs / "python", self.scratch),
+        ):
+            with self.subTest(command=command, path=path):
+                run(command, path)
+                prefix = self.out.read_text()
+                self.assertTrue(home.samefile(prefix), prefix)
+                self.out.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "'python'"):
+            run("python", self.scratch)
+        self.assertFalse(self.out.exists())
 
     def test_processes_deaf_to_the_stop_signal_or_in_a_session_of_their_own_are_killed_after_the_grace(self):
         with self.assertRaises(runbudget.BudgetExceeded):

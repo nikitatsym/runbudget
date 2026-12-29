@@ -29,18 +29,21 @@ pip install runbudget    # or: uv add --dev runbudget; uv tool install runbudget
 **2. Measure** any command:
 
 ```console
-$ runbudget measure -- python3 -m unittest
-... INFO python3 -m unittest: 31_204_518_377 instructions on linux-x86_64; 14.2 s CPU, 9.8 s wall
+$ runbudget measure -- python -m unittest
+... INFO python -m unittest: 31_204_518_377 instructions on linux-x86_64; 14.2 s CPU, 9.8 s wall
 ```
+
+`python` is the Python of the active virtual environment. On Windows an
+environment has no `python3`, so that name finds another Python or none.
 
 **3. Check** it against that number, one for each platform it runs on:
 
 ```sh
-runbudget --budget linux-x86_64=31_200_000_000 --budget macos-arm64=33_900_000_000 -- python3 -m unittest
+runbudget --budget linux-x86_64=31_200_000_000 --budget macos-arm64=33_900_000_000 -- python -m unittest
 ```
 
 The command's standard input is empty, so give it its script and data as files:
-`python3 -` would find nothing to run there and pass, or on Windows wait
+`python -` would find nothing to run there and pass, or on Windows wait
 forever.
 
 A Python script can hold itself instead:
@@ -63,9 +66,9 @@ is what the budget is for. If the run is worth its new price, put
 prints the new number beside the old one. The last line is the whole command:
 
 ```console
-$ runbudget measure -- python3 check.py
+$ runbudget measure -- python check.py
 ... INFO check.py: 41_876_020_115 instructions on linux-x86_64, was 31_200_000_000 (+34.2%); 19.0 s CPU, 13.1 s wall
-... INFO python3 check.py: 42_003_417_902 instructions on linux-x86_64; 19.1 s CPU, 13.3 s wall
+... INFO python check.py: 42_003_417_902 instructions on linux-x86_64; 19.1 s CPU, 13.3 s wall
 ```
 
 Nothing is held to its number under `measure`, and nothing is written anywhere:
@@ -128,9 +131,16 @@ platform_key()
   with `x86_64` or `arm64`. WSL2 is Linux.
 
 On the command line these are `--budget`, `--limit`, `--percent` and `--extra`.
-`hold()` and the command exit with the run's own exit code, with 124 past a
-budget, or with 125 when the run could not be checked. Reports go to standard
-error.
+Reports go to standard error. `hold()` and the `runbudget` command exit with the
+run's own exit code or one of these, of which `hold()` has only 124 and 125:
+
+| Code | Meaning |
+|---|---|
+| 124 | the run went past its budget |
+| 125 | the run could not be checked |
+| 126 | the command to run cannot be started |
+| 127 | the command to run is not found |
+| 2 | runbudget's own arguments are wrong |
 
 A run past its budget gets a stop signal (SIGTERM; CTRL_BREAK on Windows) and is
 killed 2 seconds later. Whatever a run leaves behind when it exits is killed
@@ -192,6 +202,10 @@ uv tool install --managed-python runbudget
 
 Install it again after upgrading runbudget; `runbudget windows uninstall`
 removes it. A run fails as unchecked while a profiler samples the processors.
+
+runbudget starts no batch file, which is what `npm` and many other `.cmd` and
+`.bat` tools are: `cmd` would read its arguments by rules of its own. Start one
+through `cmd` yourself: `runbudget measure -- cmd /c npm test`.
 
 ## Development
 
