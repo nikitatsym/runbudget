@@ -1,12 +1,12 @@
 """The runbudget command.
 
-runbudget --budget PLATFORM=N... [--percent P] [--extra N] [--wall-seconds S] -- COMMAND...
+runbudget --budget PLATFORM=N... [--percent P] [--extra N] -- COMMAND...
     Run COMMAND held to the N instructions it measured on this platform, such as linux-x86_64, plus a margin.
-runbudget --limit PLATFORM=N... [--wall-seconds S] -- COMMAND...
+runbudget --limit PLATFORM=N... -- COMMAND...
     Run COMMAND held to N instructions, an assigned number, with no margin.
 runbudget measure -- COMMAND...
     Run COMMAND and report the instructions it took, and those of every run held below it beside the number that
-    run was given. No run is held to its number meanwhile, only to its wall limit.
+    run was given. No run is held to its number meanwhile.
 runbudget windows install --user USER
     Install the helper that counts instructions for USER's runs on Windows; as an administrator.
 runbudget windows uninstall
@@ -43,7 +43,6 @@ def main(argv=None):
     numbers.add_argument("--limit", action="append", type=_number, metavar="PLATFORM=N")
     parser.add_argument("--percent", type=float, default=runbudget.PERCENT)
     parser.add_argument("--extra", type=int, default=runbudget.EXTRA)
-    parser.add_argument("--wall-seconds", type=float)
     parser.add_argument("command", nargs="+")
     args = parser.parse_args(argv)
     try:
@@ -52,7 +51,6 @@ def main(argv=None):
             args.limit and dict(args.limit),
             args.percent,
             args.extra,
-            args.wall_seconds,
         )
     except ValueError as error:
         print(f"{parser.format_usage()}runbudget: error: {error}", file=sys.stderr)

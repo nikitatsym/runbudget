@@ -16,7 +16,7 @@ Macs. Windows needs [a helper](#windows), installed once by an administrator.
 **What it does not see.** Work on a GPU is not counted. Waiting takes no
 instructions: a run that got slower because of the network, a `sleep`, a queue,
 or work that no longer goes in parallel keeps its count. A run that hangs is not
-noticed either, unless you give it a wall limit.
+noticed either.
 
 ## Use
 
@@ -110,8 +110,8 @@ What makes a count unsteady:
 ## Reference
 
 ```python
-hold(budget, *, percent=20, extra=2_000_000_000, wall_seconds=None)
-hold(limit=..., wall_seconds=None)
+hold(budget, *, percent=20, extra=2_000_000_000)
+hold(limit=...)
 run(command, budget, ..., name=None, cwd=None, env=None)
 platform_key()
 ```
@@ -126,14 +126,11 @@ platform_key()
   `runbudget` command.
 - `platform_key()` is this machine's platform: `linux-`, `macos-` or `windows-`
   with `x86_64` or `arm64`. WSL2 is Linux.
-- `wall_seconds` fails a run that takes longer by the clock, and kills it if it
-  still runs, also under `measure`. Leave plenty of room, as a busy machine is
-  slow.
 
-On the command line these are `--budget`, `--limit`, `--percent`, `--extra` and
-`--wall-seconds`. `hold()` and the command exit with the run's own exit code,
-with 124 past a budget or wall limit, or with 125 when the run could not be
-checked. Reports go to standard error.
+On the command line these are `--budget`, `--limit`, `--percent` and `--extra`.
+`hold()` and the command exit with the run's own exit code, with 124 past a
+budget, or with 125 when the run could not be checked. Reports go to standard
+error.
 
 A run past its budget gets a stop signal (SIGTERM; CTRL_BREAK on Windows) and is
 killed 2 seconds later. Whatever a run leaves behind when it exits is killed

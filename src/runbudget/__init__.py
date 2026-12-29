@@ -55,7 +55,7 @@ _held = False
 
 
 class BudgetExceeded(RuntimeError):
-    """A run went past its instructions or its wall limit; whatever still ran was killed."""
+    """A run went past its instructions; whatever still ran was killed."""
 
 
 class Unchecked(RuntimeError):
@@ -81,12 +81,12 @@ def platform_key():
     return f"{_SYSTEMS[sys.platform]}-{machine}"
 
 
-def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=None):
+def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA):
     """Hold the rest of this script's run, with every process it starts, to a number of instructions.
 
     `budget` is what the run took when it was measured, by platform: {"linux-x86_64": 12_660_000_000}. The run may
     take `percent` of that and `extra` instructions more. `limit`, given instead and by platform too, is an assigned
-    number, with no margin. `wall_seconds` limits the run's wall time as well.
+    number, with no margin.
 
     Call it once, first thing in the script, from the main thread and before heavy imports: this process becomes
     the run's supervisor and starts the script again, from the top, as its child, where hold() returns. The child's
@@ -99,7 +99,7 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=
     if _held:
         raise RuntimeError("hold() was already called in this process")
     _held = True
-    budget = _Budget(budget, limit, percent, extra, wall_seconds)
+    budget = _Budget(budget, limit, percent, extra)
     supervisor = os.environ.pop(HELD, None)
     if supervisor is None:
         sys.exit(_exit_code(lambda: _start_again(budget)))
@@ -109,18 +109,7 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=
     signal.signal(_STOP, _terminated)
 
 
-def run(
-    command,
-    budget=None,
-    *,
-    limit=None,
-    percent=PERCENT,
-    extra=EXTRA,
-    wall_seconds=None,
-    name=None,
-    cwd=None,
-    env=None,
-):
+def run(command, budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, name=None, cwd=None, env=None):
     """Run `command` held to a number of instructions, given as to hold(), and return its exit code as
     subprocess.Popen.returncode gives it.
 
@@ -133,7 +122,7 @@ def run(
     """
     code, breach = _supervise(
         command,
-        _Budget(budget, limit, percent, extra, wall_seconds),
+        _Budget(budget, limit, percent, extra),
         name=name or _line(command),
         env=os.environ if env is None else env,
         stops=(_STOP,),
@@ -145,10 +134,9 @@ def run(
 
 
 class _Budget:
-    """What a run is held to: `numbers` of instructions by platform, measured, which get a margin, or assigned,
-    and the seconds of wall time it may take, or None."""
+    """What a run is held to: `numbers` of instructions by platform, measured, which get a margin, or assigned."""
 
-    def __init__(self, budget, limit=None, percent=PERCENT, extra=EXTRA, wall_seconds=None):
+    def __init__(self, budget, limit=None, percent=PERCENT, extra=EXTRA):
         if (budget is None) == (limit is None):
             raise ValueError("a run takes either a budget, which is what it measured, or an assigned limit")
         self.assigned = budget is None
@@ -160,9 +148,7 @@ class _Budget:
             raise ValueError("a limit takes no margin: percent and extra go with a measured budget")
         if not (0 <= percent < math.inf and 0 <= extra < math.inf):
             raise ValueError(f"a margin is at least 0% and 0 instructions, not {percent}% and {extra}")
-        if wall_seconds is not None and not 0 < wall_seconds < math.inf:
-            raise ValueError(f"wall_seconds must be a positive finite number, not {wall_seconds!r}")
-        self.percent, self.extra, self.wall_seconds = percent, extra, wall_seconds
+        self.percent, self.extra = percent, extra
 
     def most(self, key):
         """The most instructions the run may take on the platform `key`."""
@@ -292,7 +278,7 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
         tree = _platform.Tree()
         try:
             tree.start(command, cwd, env)
-            stopped = _watch(tree, limit, budget.wall_seconds, started)
+            stopped = _watch(tree, limit)
             wall = time.monotonic() - started
             if stopped is None and (left := tree.running()):
                 log("WARN", f"{name} exited and left these running, which are killed now:\n{_listing(left)}")
@@ -316,10 +302,6 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
         end = "exited" if stopped is None else "was stopped"
         advice = budget.advice(key)
         return tree.returncode, f"{name} broke its budget: {spent} when it {end}, {took}. {advice}{running}"
-    if budget.wall_seconds is not None and wall >= budget.wall_seconds:
-        return tree.returncode, (
-            f"{name} broke its wall limit of {budget.wall_seconds:g} s: {spent}, {took}.{running}"
-        )
     if count.problem:
         end = "is not checked" if stopped is None else "was stopped unchecked"
         raise Unchecked(f"{name}: {count.problem}, so the run {end}")
@@ -330,13 +312,12 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
     return tree.returncode, None
 
 
-def _watch(tree, limit, wall_seconds, started):
-    """Wait until the command exits and return None, or until the run is past `limit` instructions or
-    `wall_seconds`, None being no limit, or its count is lost for good, and return the processes running then."""
+def _watch(tree, limit):
+    """Wait until the command exits and return None, or until the run is past `limit` instructions, None being no
+    limit, or its count is lost for good, and return the processes running then."""
     while not tree.wait(READ_STEP):
-        late = wall_seconds is not None and time.monotonic() - started >= wall_seconds
         count = tree.instructions()
-        if _past(count, limit) or not count.floor or late:
+        if _past(count, limit) or not count.floor:
             return tree.running()
     return None
 

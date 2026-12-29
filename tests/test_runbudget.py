@@ -90,7 +90,7 @@ Path(sys.argv[1]).write_text(str(orphan.pid))
 # held.py LIMIT MODE OUT ...
 HELD = """
 import runbudget
-runbudget.hold(limit={runbudget.platform_key(): int(sys.argv[1])}, wall_seconds=60)
+runbudget.hold(limit={runbudget.platform_key(): int(sys.argv[1])})
 mode, out = sys.argv[2], Path(sys.argv[3])
 if mode == "exit":
     print("past hold()", sys.stdin.read())
@@ -284,16 +284,6 @@ class DecisionTest(unittest.TestCase):
         self.assertIn("INFO job exited with 3 after 1_000_000_000 instructions", report)
         self.assertNotIn("was", report)
 
-    def test_a_wall_limit_holds_under_a_measure_too_and_for_a_run_over_before_the_first_look(self):
-        for measuring, looks in itertools.product((None, runbudget._token()), (1000, 0)):
-            with (
-                self.subTest(measuring=measuring, looks=looks),
-                self.assertRaisesRegex(runbudget.BudgetExceeded, r"^job broke its wall limit of 0\.001 s"),
-            ):
-                tree = FakeTree(Count(5, None), looks=looks)
-                tree.start = lambda command, cwd, env: time.sleep(0.002)
-                self.supervise(tree, measuring, budget=ROOMY, wall_seconds=0.001)
-
     def test_a_count_that_is_not_the_runs_whole_work_passes_no_run_and_breaks_one_only_as_a_floor(self):
         whole, floor, loose = Count(200, None), Count(200, "shared"), Count(200, "garbled", False)
         for case, tree, limit, error, message in (
@@ -326,7 +316,7 @@ class DecisionTest(unittest.TestCase):
 
         tree.wait, tree.instructions = wait, instructions
         with mock.patch.object(runbudget.time, "monotonic", lambda: clock[0]):
-            self.supervise(tree, limit={KEY: 10**15}, wall_seconds=1000)
+            self.supervise(tree, limit={KEY: 10**15})
         gaps = [later - earlier for earlier, later in itertools.pairwise([*reads, clock[0]])]
         self.assertLess(max(gaps), 0.1)
 
@@ -371,8 +361,6 @@ class DecisionTest(unittest.TestCase):
             {"budget": ROOMY, "percent": float("nan")},
             {"budget": ROOMY, "extra": -1},
             {"limit": ROOMY, "percent": 5},
-            {"limit": ROOMY, "wall_seconds": 0},
-            {"limit": ROOMY, "wall_seconds": float("nan")},
         ):
             with self.subTest(options), self.assertRaises(ValueError):
                 self.supervise(FakeTree(Count(5, None)), **options)
@@ -413,7 +401,6 @@ class CommandLineTest(unittest.TestCase):
             ["--budget", f"{KEY}=0"],
             [*budget, "--percent", "-1"],
             [*limit, "--percent", "5"],
-            [*limit, "--wall-seconds", "nan"],
         ):
             with self.subTest(options), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as caught:
@@ -585,7 +572,7 @@ class BudgetTest(Scratch):
         stderr = io.StringIO()
         command = [sys.executable, str(self.script("command.py", body)), str(self.out)]
         with contextlib.redirect_stderr(stderr):
-            code = runbudget.run(command, **{"budget": ROOMY, "wall_seconds": 60, "name": "job", **options})
+            code = runbudget.run(command, **{"budget": ROOMY, "name": "job", **options})
         return code, stderr.getvalue()
 
     def count(self, body):
@@ -642,7 +629,7 @@ class BudgetTest(Scratch):
 
     def test_a_command_that_cannot_start_fails_for_that_reason(self):
         with self.assertRaises(OSError):
-            runbudget.run([str(self.scratch / "no such command")], ROOMY, wall_seconds=60)
+            runbudget.run([str(self.scratch / "no such command")], ROOMY)
 
     def test_processes_deaf_to_the_stop_signal_or_in_a_session_of_their_own_are_killed_after_the_grace(self):
         with self.assertRaises(runbudget.BudgetExceeded):
