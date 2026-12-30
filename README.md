@@ -57,8 +57,9 @@ if __name__ == "__main__":
 import build123d  # and other heavy imports, after hold()
 ```
 
-A run may take 20% and 2 G (2 * 10^9) instructions more than its number. Past
-that it fails, and so does a run on a platform without a number.
+A run may go over its number by 20% plus 2 G (2 * 10^9) instructions: with
+31.2 G as its number it is stopped at about 39.4 G. On a platform that you gave
+no number for, the run fails without starting.
 
 **4. Update** the number when the run fails. First find what got dearer: this
 is what the budget is for. If the run is worth its new price, put
