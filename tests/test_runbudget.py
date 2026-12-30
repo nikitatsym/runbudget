@@ -4,6 +4,7 @@ BudgetTest needs this machine to count instructions and fails where it does not,
 says why it cannot: then a real run must fail for that reason instead.
 """
 
+import _thread
 import contextlib
 import ctypes
 import errno
@@ -25,7 +26,7 @@ from unittest import mock
 
 import runbudget
 from runbudget import __main__ as command_line
-from runbudget._common import Count
+from runbudget._common import Count, Process
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 WINDOWS = os.name == "nt"
@@ -42,9 +43,13 @@ BUSY_SHIFT = 0.03 if WINDOWS else 0.01
 ADDED_SHIFT = 0.03 if WINDOWS else 0.01
 # The longest a test's own subprocess may take.
 PATIENCE = 300
+STOPS = (signal.SIGBREAK,) if WINDOWS else (signal.SIGTERM, signal.SIGHUP)
 
 # These tests may run under a measure, which would keep their runs from breaking any budget.
 os.environ.pop(runbudget.MEASURE, None)
+# Unlike nohup's SIG_IGN, a Python handler resets to the default on exec.
+if not WINDOWS and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+    signal.signal(signal.SIGHUP, lambda number, frame: None)
 
 PRELUDE = f"""
 import os, signal, subprocess, sys, tempfile, time
@@ -88,6 +93,12 @@ orphan = subprocess.Popen(HANG, **APART)
 Path(sys.argv[1]).write_text(str(orphan.pid))
 """
 
+PARENT = """
+child = subprocess.Popen(HANG)
+Path(sys.argv[1]).write_text(str(child.pid))
+child.wait()
+"""
+
 # held.py LIMIT MODE OUT ...
 HELD = """
 import runbudget
@@ -104,6 +115,27 @@ if mode in ("burn", "hang"):
     child.wait()
 if mode == "nest":
     sys.exit(subprocess.run([sys.executable, *sys.argv[4:]]).returncode)
+if mode == "tidy":
+    try:
+        out.write_text("at work")
+        while True:
+            time.sleep(0.05)
+    finally:
+        time.sleep(0.5)
+        out.write_text("tidied")
+if mode == "run":
+    # After run() stops with the script, another stop must not interrupt the script's cleanup.
+    working = "import sys, time; open(sys.argv[1], 'w').write('at work'); time.sleep(600)"
+    try:
+        runbudget.run([sys.executable, "-c", working, str(out)], limit={runbudget.platform_key(): int(sys.argv[1])})
+    finally:
+        signal.raise_signal(STOP)
+        out.write_text("tidied")
+if mode == "await":
+    out.write_text("waiting")
+    while out.exists():
+        time.sleep(0.05)
+    sys.exit(3)
 """
 
 # Runs its arguments as a script of Python's in this console, presses Ctrl-C there once the last of them, a file,
@@ -185,6 +217,12 @@ class Scratch(unittest.TestCase):
             **options,
         )
 
+    def await_out(self):
+        """Wait up to a minute for the run to write something to `self.out`."""
+        deadline = time.monotonic() + 60
+        while not (self.out.exists() and self.out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
     def assert_dead(self, path):
         """Every process whose pid the file `path` holds has died."""
         for pid in map(int, path.read_text().split()):
@@ -198,7 +236,7 @@ class FakeTree:
         self.count, self.last, self.looks, self.returncode = count, final or count, looks, code
         self.env = None
 
-    def start(self, command, cwd, env):
+    def start(self, command, cwd, env, act):
         self.env = env
 
     def wait(self, timeout):
@@ -337,24 +375,21 @@ class DecisionTest(unittest.TestCase):
             list(map(repr, chain)), ["OSError('close')", "RuntimeError('kill')", "Unchecked('start')"]
         )
 
-    def test_a_stop_signal_while_the_run_starts_or_is_killed_ends_this_process_once_it_is_cleaned_up(self):
-        for during in ("start", "kill"):
-            with self.subTest(during):
-                tree, steps = FakeTree(Count(5, None)), []
+    def test_leftovers_are_reported_after_cleanup_and_a_stop_signal_cuts_the_report_short(self):
+        steps, tree = [], FakeTree(Count(5, None))
+        tree.running = lambda: [Process(7, 1, 0.0, "left")]
+        tree.kill = lambda: steps.append("kill") or 0.0
+        tree.close = lambda: steps.append("close")
 
-                def step(name):
-                    if name == during:
-                        signal.raise_signal(runbudget._STOP)
-                    steps.append(name)
-                    return 0.0
+        def log(level, message):
+            steps.append(level)
+            signal.raise_signal(runbudget._STOP)
+            steps.append("reported")
 
-                tree.start = lambda command, cwd, env: step("start")
-                tree.kill = lambda: step("kill")
-                tree.close = lambda: step("close")
-                with self.assertRaises(SystemExit) as caught:
-                    self.supervise(tree, budget=ROOMY)
-                self.assertEqual(caught.exception.code, 128 + runbudget._STOP)
-                self.assertEqual(steps[-2:], ["kill", "close"])
+        with mock.patch.object(runbudget, "log", log), self.assertRaises(SystemExit) as caught:
+            self.supervise(tree, limit={KEY: G})
+        self.assertEqual(steps, ["kill", "close", "WARN"])
+        self.assertEqual(caught.exception.code, 128 + runbudget._STOP)
 
     def test_arguments_that_hold_a_run_to_nothing_clear_are_refused(self):
         for options in (
@@ -369,6 +404,164 @@ class DecisionTest(unittest.TestCase):
         ):
             with self.subTest(options), self.assertRaises(ValueError):
                 self.supervise(FakeTree(Count(5, None)), **options)
+
+
+class StoppedTree(FakeTree):
+    """An over-budget run that records its steps. `raising` maps steps to signals. The step named `failing`
+    fails after sending its signal, if any."""
+
+    def __init__(self, raising, failing):
+        super().__init__(Count(9 * G, None), looks=1)
+        self.raising, self.failing, self.steps = raising, failing, []
+
+    def step(self, name):
+        self.steps.append(name)
+        if name in self.raising:
+            signal.raise_signal(self.raising[name])
+        if name == self.failing:
+            raise RuntimeError(name)
+
+    def start(self, command, cwd, env, act):
+        act()
+        self.step("start")
+
+    def wait(self, timeout):
+        self.step("wait")
+        return super().wait(timeout)
+
+    def kill(self):
+        self.step("kill")
+        return 0.0
+
+    def close(self):
+        self.step("close")
+
+
+class SignalTest(Scratch):
+    """Inject signals at Python function entry and around C calls. The caller's handlers record stop signals
+    that arrive outside supervision."""
+
+    def setUp(self):
+        super().setUp()
+        self.reached = []
+        self.handlers = dict.fromkeys(STOPS, lambda number, frame: self.reached.append(number))
+        self.handlers[signal.SIGINT] = signal.default_int_handler
+        for number in self.handlers:
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        self.ways = {
+            "run()": lambda: runbudget.run(["job"], limit={KEY: G}),
+            "command line": lambda: self.finish(command_line._supervise),
+            "hold()": lambda: self.finish(lambda command, budget: runbudget._start_again(budget)),
+        }
+
+    def finish(self, supervise):
+        _, breach = supervise(["job"], runbudget._Budget(None, {KEY: G}))
+        raise runbudget.BudgetExceeded(breach)
+
+    def at_every_moment(self, way, strike, check, raising=(), failing=None):
+        """Repeat `way` with `strike` at each profile event in turn. Pass the steps and exception to `check`.
+        `raising` and `failing` control StoppedTree."""
+
+        def profile(frame, event, argument):
+            if event != "return" and frame is not here and frame.f_code.co_filename in ours:
+                if next(passed) == moment:
+                    sys.setprofile(None)
+                    # Keep the loop in C so all signals are pending before Python handles the first.
+                    list(map(_thread.interrupt_main, strike))
+
+        def tree():
+            made = StoppedTree(raising, failing)
+            made.steps = steps
+            return made
+
+        here, ours = sys._getframe(), (runbudget.__file__, __file__)
+        for moment in itertools.count():
+            passed, steps = itertools.count(), []
+            for number, handler in self.handlers.items():
+                signal.signal(number, handler)
+            self.reached.clear()
+            with (
+                self.subTest(way=way, strike=strike, raising=raising, failing=failing, moment=moment),
+                mock.patch.object(tempfile, "tempdir", str(self.scratch)),
+                mock.patch.object(runbudget._platform, "Tree", tree),
+            ):
+                with self.assertRaises(BaseException) as caught:
+                    sys.setprofile(profile)
+                    try:
+                        self.ways[way]()
+                    finally:
+                        sys.setprofile(None)
+                if next(passed) <= moment:
+                    # Catch a profiler that misses the run.
+                    self.assertGreater(moment, 30)
+                    return
+                left = list(self.scratch.iterdir())
+                for path in left:
+                    path.unlink()
+                check(steps, caught.exception)
+                self.assertEqual(left, [])
+                for number in STOPS:
+                    self.reached.clear()
+                    signal.raise_signal(number)
+                    self.assertEqual(self.reached, [number], "the caller's signal handler was not restored")
+
+    def assert_stopped(self, error, numbers):
+        """Expect SystemExit for one of `numbers` unless the caller caught a stop signal."""
+        if not self.reached:
+            self.assertIsInstance(error, SystemExit)
+            self.assertIn(error.code, [128 + number for number in numbers])
+
+    def test_single_and_paired_signals_never_skip_cleanup(self):
+        every = (*STOPS, signal.SIGINT)
+        for way, strike in itertools.product(
+            self.ways, [*((number,) for number in every), *itertools.combinations(every, 2)]
+        ):
+
+            def check(steps, error):
+                if steps:
+                    self.assertEqual(steps[-2:], ["kill", "close"])
+                    self.assertEqual(steps.count("kill"), 1)
+                if strike != (signal.SIGINT,):
+                    self.assert_stopped(error, strike)
+                elif way == "run()" or not isinstance(error, SystemExit):
+                    self.assertIsInstance(error, KeyboardInterrupt)
+
+            self.at_every_moment(way, strike, check)
+
+    def test_stop_signals_take_priority_over_ctrl_c_in_either_order(self):
+        for number in STOPS:
+
+            def check(steps, error):
+                if number in strike or "wait" in steps:
+                    self.assert_stopped(error, (number,))
+
+            for strike, raising in (
+                ((number,), {"wait": signal.SIGINT}),
+                ((number,), {"kill": signal.SIGINT}),
+                ((signal.SIGINT,), {"wait": number}),
+            ):
+                self.at_every_moment("run()", strike, check, raising)
+
+    def test_stop_signals_do_not_hide_kill_or_close_errors(self):
+        for way, number, failing in itertools.product(self.ways, STOPS, ("kill", "close")):
+
+            def check(steps, error):
+                self.assertEqual(repr(error), f"RuntimeError('{failing}')")
+                self.assertEqual(steps[-2:], ["kill", "close"])
+
+            self.at_every_moment(way, (number,), check, failing=failing)
+
+    def test_the_callers_handler_gets_each_ctrl_c_and_the_run_still_exceeds_its_budget(self):
+        pressed = []
+        self.handlers[signal.SIGINT] = lambda number, frame: pressed.append(number)
+
+        def check(steps, error):
+            came = len(pressed)
+            pressed.clear()
+            self.assertIsInstance(error, runbudget.BudgetExceeded)
+            self.assertEqual(came, 2)
+
+        self.at_every_moment("run()", (signal.SIGINT,), check, raising={"kill": signal.SIGINT})
 
 
 class CarriedOverTest(Scratch):
@@ -507,7 +700,7 @@ class LinuxTest(Scratch):
         tree = runbudget._platform.Tree()
         self.addCleanup(tree.close)
         with mock.patch.object(runbudget._platform, "_instruction_counter", return_value=None):
-            tree.start(["sh", "-c", "exit 17"], None, os.environ)
+            tree.start(["sh", "-c", "exit 17"], None, os.environ, lambda: None)
         self.addCleanup(sys.setprofile, None)
         sys.setprofile(read)
         self.assertTrue(tree.wait(PATIENCE))
@@ -524,9 +717,83 @@ class LinuxTest(Scratch):
 # test-skip: launchd jobs are macOS's
 @unittest.skipUnless(sys.platform == "darwin", "launchd jobs are macOS's")
 class MacTest(Scratch):
-    def labels(self):
-        listed = subprocess.run(["launchctl", "list"], capture_output=True, text=True, check=True).stdout
-        return {line.split()[-1] for line in listed.splitlines() if "runbudget." in line}
+    def setUp(self):
+        super().setUp()
+        self.trees = []
+
+        class Tree(runbudget._platform.Tree):
+            def __init__(tree):
+                super().__init__()
+                self.trees.append(tree)
+
+        patch = mock.patch.object(runbudget._platform, "Tree", Tree)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_cleaned_up(self):
+        """Check that the only run left neither a directory nor a launchd job."""
+        [tree] = self.trees
+        self.assertFalse(tree._directory.exists())
+        job = ["launchctl", "print", f"{tree._domain}/{tree._label}"]
+        self.assertNotEqual(subprocess.run(job, capture_output=True).returncode, 0)
+
+    def stop_run(self, command, function):
+        """Send SIGHUP as soon as the C function named `function` returns to the macOS backend."""
+
+        def profile(frame, event, called):
+            if event == "c_return" and called.__name__ == function:
+                if frame.f_code.co_filename == runbudget._platform.__file__:
+                    sys.setprofile(None)
+                    signal.raise_signal(signal.SIGHUP)
+
+        with self.assertRaises(SystemExit) as caught:
+            sys.setprofile(profile)
+            try:
+                runbudget.run(command, ROOMY)
+            finally:
+                sys.setprofile(None)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGHUP)
+        self.assert_cleaned_up()
+
+    def test_sighup_just_after_go_leaves_no_process_in_the_coalition(self):
+        platform, usage = runbudget._platform, runbudget._platform._usage
+        command = [sys.executable, str(self.script("command.py", ORPHANING)), str(self.out)]
+
+        def counting(coalition):
+            """A zero count would stop the job before 'go' on Macs without instruction counters."""
+            fields = usage(coalition)
+            fields[platform._CPU_INSTRUCTIONS] += 1
+            return fields
+
+        with mock.patch.object(platform, "_usage", counting):
+            self.stop_run(command, "sendall")
+        coalition = self.trees[0]._coalition
+        left = [pid for pid in platform._all_pids() if platform._coalition(pid) == coalition]
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        self.assertEqual(left, [])
+
+    def test_sighup_stops_a_slow_job_without_waiting_for_startup(self):
+        slow = self.scratch / "slow.py"
+        slow.write_text("import time; time.sleep(600)")
+        began = time.monotonic()
+        with mock.patch.object(runbudget._platform, "_JOB", slow):
+            self.stop_run(["job"], "select")
+        self.assertLess(time.monotonic() - began, runbudget._platform._START_PATIENCE / 2)
+
+    def test_parents_are_listed_before_children_for_shutdown(self):
+        parent = subprocess.Popen([sys.executable, str(self.script("parent.py", PARENT)), str(self.out)])
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        self.await_out()
+        child = int(self.out.read_text())
+        self.addCleanup(os.kill, child, signal.SIGKILL)
+        tree = runbudget._platform.Tree()
+        self.addCleanup(shutil.rmtree, tree._directory)
+        tree._coalition = runbudget._platform._coalition(parent.pid)
+        # macOS can list the child first.
+        with mock.patch.object(runbudget._platform, "_all_pids", return_value=[child, parent.pid]):
+            self.assertEqual([pid for pid, _ in tree._members()], [parent.pid, child])
 
     def test_a_mac_that_counts_nothing_stops_the_job_before_its_command_and_leaves_nothing(self):
         usage = runbudget._platform._usage
@@ -536,15 +803,25 @@ class MacTest(Scratch):
             fields[runbudget._platform._CPU_INSTRUCTIONS] = 0
             return fields
 
-        labels, directories = self.labels(), set(Path(tempfile.gettempdir()).glob("runbudget-*"))
         with (
             mock.patch.object(runbudget._platform, "_usage", counting_nothing),
             self.assertRaisesRegex(runbudget.Unchecked, "this Mac counts no instructions"),
         ):
             runbudget.run([sys.executable, "-c", f"open({str(self.out)!r}, 'w').close()"], ROOMY)
         self.assertFalse(self.out.exists())
-        self.assertEqual(self.labels(), labels)
-        self.assertEqual(set(Path(tempfile.gettempdir()).glob("runbudget-*")), directories)
+        self.assert_cleaned_up()
+
+    def test_stop_signals_cannot_interrupt_launchctl(self):
+        launchctl = self.scratch / "launchctl"
+        kills = "".join(f"kill -{number:d} $$\n" for number in (*STOPS, signal.SIGINT))
+        launchctl.write_text(f"#!/bin/sh\n{kills}")
+        launchctl.chmod(0o755)
+        tree = runbudget._platform.Tree()
+        self.addCleanup(shutil.rmtree, tree._directory, ignore_errors=True)
+        with mock.patch.dict(os.environ, {"PATH": str(self.scratch)}):
+            tree.start(["job"], None, {}, lambda: None)
+            tree.close()
+        self.assertFalse(tree._directory.exists())
 
     def test_a_run_below_counts_live_until_it_is_over_and_is_read_no_more_after(self):
         def usage(instructions):
@@ -700,7 +977,7 @@ class BudgetTest(Scratch):
     def test_an_orphan_left_running_is_named_and_killed(self):
         code, stderr = self.run_script(ORPHANING)
         self.assertEqual(code, 0)
-        self.assertIn("WARN job exited and left these running, which are killed now:\n", stderr)
+        self.assertIn("WARN job exited and left these running, which were killed:\n", stderr)
         self.assert_dead(self.out)
 
     def test_hold_runs_the_script_once_with_no_input_and_passes_on_its_exit_code(self):
@@ -740,13 +1017,77 @@ class BudgetTest(Scratch):
         )
         self.addCleanup(supervisor.kill)
         if not WINDOWS:
-            deadline = time.monotonic() + 60
-            while not (self.out.exists() and self.out.read_text()) and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.await_out()
             supervisor.send_signal(signal.SIGINT)
         _, stderr = supervisor.communicate(timeout=PATIENCE)
         self.assertEqual(supervisor.returncode, 128 + signal.SIGINT, stderr)
         self.assert_dead(self.out)
+
+    def signalled(self, number, *arguments, under=()):
+        """Run `python ...` with the optional prefix `under`. Signal the supervisor's process group once the run
+        writes to `self.out` or the wait expires. Return the supervisor and the path to its combined output."""
+        self.out.unlink(missing_ok=True)
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"process_group": 0}
+        report = self.scratch / "report"
+        with report.open("w") as output:
+            supervisor = subprocess.Popen(
+                [*under, sys.executable, *map(str, arguments)],
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                env={**os.environ, "PYTHONPATH": str(SRC)},
+                **group,
+            )
+        self.addCleanup(supervisor.wait)
+        self.addCleanup(supervisor.kill)
+        self.await_out()
+        if WINDOWS:
+            supervisor.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(supervisor.pid, number)
+        return supervisor, report
+
+    def test_stop_signals_end_nested_runs_but_nohup_protects_them_from_sighup(self):
+        held = [self.script("held.py", HELD), 1000 * G]
+        nested = ["-m", "runbudget", "measure", "--", sys.executable, *held, "nest", "-", *held]
+        for number in STOPS:
+            with self.subTest(number):
+                supervisor, report = self.signalled(number, *nested, "hang", self.out)
+                self.assertEqual(supervisor.wait(PATIENCE), 128 + number, report.read_text())
+                self.assert_dead(self.out)
+        if not WINDOWS:
+            supervisor, report = self.signalled(signal.SIGHUP, *nested, "await", self.out, under=["nohup"])
+            # Let the script exit with its own status if it survived SIGHUP.
+            self.out.unlink()
+            self.assertEqual(supervisor.wait(PATIENCE), 3, report.read_text())
+
+    def test_a_stop_known_before_the_command_starts_keeps_it_from_starting(self):
+        class Stop(Exception):
+            pass
+
+        def act():
+            raise Stop
+
+        command = [sys.executable, "-c", f"open({str(self.out)!r}, 'w').close()"]
+        tree = runbudget._platform.Tree()
+        try:
+            with self.assertRaises(Stop):
+                tree.start(command, None, os.environ, act)
+                # On macOS the first wait() that finds the job connected starts the command.
+                while not tree.wait(1):
+                    pass
+        finally:
+            tree.kill()
+            tree.close()
+        self.assertFalse(self.out.exists())
+
+    def test_a_held_script_finishes_cleanup_after_a_stop_signal_to_the_group(self):
+        held = [self.script("held.py", HELD), 1000 * G]
+        for number, mode in itertools.product(STOPS, ("tidy", "run")):
+            with self.subTest(number, mode=mode):
+                supervisor, report = self.signalled(number, *held, mode, self.out)
+                self.assertEqual(supervisor.wait(PATIENCE), 128 + number, report.read_text())
+                self.assertEqual(self.out.read_text(), "tidied")
 
     def test_nested_holds_count_each_level_once_and_the_innermost_breaks_its_own_limit(self):
         script = self.script("held.py", HELD)

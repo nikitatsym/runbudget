@@ -74,7 +74,8 @@ class Tree:
         self._resumed = False
         self.returncode = None
 
-    def start(self, command, cwd, env):
+    def start(self, command, cwd, env, act):
+        """Start `command`, unless `act`, called just before, raises."""
         kinds = _core_kinds()
         if len(kinds) > 1 and _vendor() == "GenuineIntel":
             raise runbudget.Unchecked(
@@ -95,6 +96,7 @@ class Tree:
         info = _create_suspended(command, cwd, env, self._job)
         self._process, self._thread, self._root = info.hProcess, info.hThread, info.dwProcessId
         self._helper.ask(_pipe.REGISTER, self._root)
+        act()
         if w.ResumeThread(self._thread) == 0xFFFFFFFF:
             raise w.error("ResumeThread")
         self._resumed = True
@@ -154,6 +156,7 @@ class Tree:
         wait until none is left and return the CPU seconds the run used."""
         if self._job is None:
             return 0.0
+        graceless = None
         if self._resumed and self._accounting().ActiveProcesses:
             # The root leads its process group, so the break reaches the group alone, even once the root has
             # exited: the handle held keeps its pid.
@@ -162,10 +165,7 @@ class Tree:
                 while self._accounting().ActiveProcesses and time.monotonic() < deadline:
                     time.sleep(_KILL_STEP)
             else:
-                log(
-                    "WARN",
-                    f"{w.error('GenerateConsoleCtrlEvent')}, so the run is terminated without its grace",
-                )
+                graceless = w.error("GenerateConsoleCtrlEvent")
         if self._accounting().ActiveProcesses:
             w.check(w.TerminateJobObject(self._job, 1), "TerminateJobObject")
         deadline = time.monotonic() + _TERMINATE_PATIENCE
@@ -175,6 +175,9 @@ class Tree:
                     f"the run's processes outlived the termination of its job by {_TERMINATE_PATIENCE:g} s"
                 )
             time.sleep(_KILL_STEP)
+        if graceless:
+            # Only now: whoever reads standard error may keep a report waiting.
+            log("WARN", f"{graceless}, so the run was terminated without its grace")
         if self._process:
             code = wt.DWORD()
             w.check(w.GetExitCodeProcess(self._process, ctypes.byref(code)), "GetExitCodeProcess")

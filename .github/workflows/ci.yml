@@ -159,14 +159,12 @@ jobs:
           name: dist
           path: dist/
 
-  # Tag the tested commit first, then publish what the tag names: a tag whose upload failed is skipped by the
-  # next release. Each step waits for the approval the pypi environment asks for. Rerun only the failed jobs: a
-  # whole new run takes the next number.
+  # Every push to main that passes checks triggers a release without manual approval.
+  # If publication fails, rerun only failed jobs: a fresh build skips the number already tagged.
   tag:
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    environment: pypi
     permissions:
       contents: write
     steps:

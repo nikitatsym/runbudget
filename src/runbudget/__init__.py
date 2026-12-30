@@ -31,7 +31,7 @@ __all__ = ["BudgetExceeded", "Unchecked", "hold", "run", "platform_key"]
 # The margin a measured number gets unless the run sets its own.
 PERCENT = 20
 EXTRA = 2_000_000_000
-# Seconds between two reads of a run's count, however fast the processor and far the limit.
+# Poll timeout in seconds for counts and signals, regardless of processor speed or distance to the limit.
 READ_STEP = 0.05
 # How long a killed run has to exit on its stop signal, removing its temporary files, before it is killed outright.
 GRACE = 2.0
@@ -51,8 +51,6 @@ SHOWN_COMMAND = 160
 _ARCHITECTURES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
 _SYSTEMS = {"linux": "linux", "darwin": "macos", "win32": "windows"}
 _STOP = signal.SIGBREAK if sys.platform == "win32" else signal.SIGTERM
-# Ctrl-C reaches the run as well, which shows it as it likes; the supervisor only kills the run.
-_STOPS = (_STOP, signal.SIGINT)
 
 _held = False
 
@@ -93,10 +91,13 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA):
 
     Call it once, first thing in the script, from the main thread and before heavy imports: this process becomes
     the run's supervisor and starts the script again, from the top, as its child, where hold() returns. The child's
-    standard input is the null device; SIGTERM (CTRL_BREAK on Windows) raises SystemExit in it, so `finally` blocks
-    get GRACE seconds before the kill. The supervisor reports on standard error and exits with the child's exit code
-    (128 + N when signal N killed it), BROKE past the budget, or UNCHECKED when the run could not be checked, as
-    when the script came through standard input and so cannot start again.
+    standard input is the null device. In the child, SIGTERM or SIGHUP (CTRL_BREAK on Windows) raises SystemExit,
+    giving `finally` blocks up to GRACE seconds before the supervisor kills the child. If the child already ignores
+    SIGHUP (terminal hangup), hold() leaves it ignored.
+
+    The supervisor reports on standard error and exits with the child's exit code (128 + N when signal N killed
+    it), BROKE past the budget, or UNCHECKED when the run could not be checked, as when the script came through
+    standard input and so cannot start again.
     """
     global _held
     if _held:
@@ -109,7 +110,8 @@ def hold(budget=None, *, limit=None, percent=PERCENT, extra=EXTRA):
     code = _exit_code(lambda: _go_on(supervisor))
     if code:
         sys.exit(code)
-    signal.signal(_STOP, _terminated)
+    for number in _stops():
+        signal.signal(number, _terminated)
 
 
 def run(command, budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, name=None, cwd=None, env=None):
@@ -120,19 +122,20 @@ def run(command, budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, name=
     is looked for in the PATH of `env`, or from `cwd` when it is a relative path. OSError says why it could not be
     started: FileNotFoundError when it was not found, and on Windows a batch file starts only through `cmd /c`. What
     it leaves running when it exits is killed. BudgetExceeded says what a run went past, Unchecked why it could not
-    be checked; both and the report on standard error call it `name`, by default its command line. Call it from the
-    main thread. On Linux this process must not ignore SIGCHLD, and must have no other children and start none
-    meanwhile: it adopts every process orphaned below it. Runs side by side go through separate processes, such as
-    the `runbudget` command.
+    be checked; both and the report on standard error call it `name`, by default its command line.
+
+    Call run() from the main thread. If this process receives SIGTERM or SIGHUP (CTRL_BREAK on Windows), run()
+    kills the run and raises SystemExit even if Ctrl-C arrives too. If killing the run or releasing its resources
+    fails, run() raises that error instead. An ignored SIGHUP (terminal hangup) stays ignored, as under nohup.
+
+    On Linux this process must not ignore SIGCHLD, and must have no other children and start none meanwhile: it
+    adopts every process orphaned below it. Runs side by side go through separate processes, such as the
+    `runbudget` command.
     """
-    code, breach = _supervise(
-        command,
-        _Budget(budget, limit, percent, extra),
-        name=name or _line(command),
-        env=os.environ if env is None else env,
-        stops=(_STOP,),
-        cwd=cwd,
-    )
+    budget = _Budget(budget, limit, percent, extra)
+    env = os.environ if env is None else env
+    with _Signals(_stops()) as signals:
+        code, breach = _supervise(command, budget, signals, name=name or _line(command), env=env, cwd=cwd)
     if breach:
         raise BudgetExceeded(breach)
     return code
@@ -235,25 +238,22 @@ def _start_again(budget):
             "read twice: put it in a file, or pass it to `python -c`"
         )
     name = " ".join([Path(sys.argv[0]).name, *sys.argv[1:]])
-    descriptor, unreached = tempfile.mkstemp(prefix="runbudget-held-")
-    os.close(descriptor)
-    try:
-        code, breach = _supervise(
-            [sys.executable, *sys.orig_argv[1:]],
-            budget,
-            name=name,
-            env={**os.environ, HELD: f"{_token()}@{unreached}"},
-            stops=_STOPS,
-        )
-        if code == 0 and breach is None and os.path.exists(unreached):
-            raise Unchecked(
-                f"{name}: hold() started the script again, from the top and with empty standard input, and it exited "
-                "before it reached hold(), so its work was not done. A script that comes through standard input goes "
-                "in a file, or to `python -c`"
-            )
-        return code, breach
-    finally:
-        Path(unreached).unlink(missing_ok=True)
+    with _Signals(_stops_and_ctrl_c()) as signals:
+        descriptor, unreached = tempfile.mkstemp(prefix="runbudget-held-")
+        try:
+            os.close(descriptor)
+            command = [sys.executable, *sys.orig_argv[1:]]
+            env = {**os.environ, HELD: f"{_token()}@{unreached}"}
+            code, breach = _supervise(command, budget, signals, name=name, env=env)
+            if code == 0 and breach is None and os.path.exists(unreached):
+                raise Unchecked(
+                    f"{name}: hold() started the script again, from the top and with empty standard input, and it "
+                    "exited before it reached hold(), so its work was not done. A script that comes through standard "
+                    "input goes in a file, or to `python -c`"
+                )
+            return code, breach
+        finally:
+            Path(unreached).unlink(missing_ok=True)
 
 
 def _go_on(supervisor):
@@ -264,9 +264,9 @@ def _go_on(supervisor):
     return 0, None
 
 
-def _supervise(command, budget, *, name, env, stops, cwd=None):
-    """Run `command` as run() does and return its exit code and the breach message or None. The signals in `stops`
-    raise SystemExit meanwhile."""
+def _supervise(command, budget, signals, *, name, env, cwd=None):
+    """Run `command` inside the active _Signals context `signals`. Return the exit code and a breach message
+    or None."""
     key = platform_key()
     measuring = os.environ.get(MEASURE)
     limit = None
@@ -279,52 +279,55 @@ def _supervise(command, budget, *, name, env, stops, cwd=None):
         raise Unchecked(f"{name} {budget.missing(key)}")
     started = time.monotonic()
     wall = None
-    with _Signals(stops) as signals:
-        tree = _platform.Tree()
+    tree = _platform.Tree()
+    try:
+        tree.start(command, cwd, env, signals.act)
+        stopped = _watch(tree, limit, signals)
+        wall = time.monotonic() - started
+        left = tree.running() if stopped is None else None
+    finally:
+        # Always close the tree. The last cleanup failure takes precedence and chains earlier errors.
         try:
-            tree.start(command, cwd, env)
-            stopped = _watch(tree, limit)
-            wall = time.monotonic() - started
-            if stopped is None and (left := tree.running()):
-                log("WARN", f"{name} exited and left these running, which are killed now:\n{_listing(left)}")
+            cpu = signals.must(tree.kill)
+            count = None if wall is None else tree.final()
         finally:
-            # Each step runs even when one before it failed: the last failure is raised, with those before it in
-            # its context.
-            with signals.waiting():
-                try:
-                    cpu = tree.kill()
-                    count = None if wall is None else tree.final()
-                finally:
-                    tree.close()
-    spent = f"{count.value:_} instructions on {key}"
-    took = f"{cpu:.1f} s CPU, {wall:.1f} s wall"
-    running = (
-        f"\nRunning when it was stopped, with the CPU seconds of each:\n{_listing(stopped)}"
-        if stopped
-        else ""
-    )
-    if _past(count, limit):
-        end = "exited" if stopped is None else "was stopped"
-        advice = budget.advice(key)
-        return tree.returncode, f"{name} broke its budget: {spent} when it {end}, {took}. {advice}{running}"
-    if count.problem:
-        end = "is not checked" if stopped is None else "was stopped unchecked"
-        raise Unchecked(f"{name}: {count.problem}, so the run {end}")
-    if tree.returncode:
-        log("INFO", f"{name} exited with {_status(tree.returncode)} after {spent}; {took}")
-    else:
-        log("INFO", f"{name}: {spent}{budget.beside(key, count.value)}; {took}")
-    return tree.returncode, None
+            signals.must(tree.close)
+    # Only now: whoever reads standard error may keep a report waiting.
+    with signals.at_once():
+        if left:
+            log("WARN", f"{name} exited and left these running, which were killed:\n{_listing(left)}")
+        spent = f"{count.value:_} instructions on {key}"
+        took = f"{cpu:.1f} s CPU, {wall:.1f} s wall"
+        running = (
+            f"\nRunning when it was stopped, with the CPU seconds of each:\n{_listing(stopped)}"
+            if stopped
+            else ""
+        )
+        if _past(count, limit):
+            end = "exited" if stopped is None else "was stopped"
+            breach = f"{name} broke its budget: {spent} when it {end}, {took}. {budget.advice(key)}{running}"
+            return tree.returncode, breach
+        if count.problem:
+            end = "is not checked" if stopped is None else "was stopped unchecked"
+            raise Unchecked(f"{name}: {count.problem}, so the run {end}")
+        if tree.returncode:
+            log("INFO", f"{name} exited with {_status(tree.returncode)} after {spent}; {took}")
+        else:
+            log("INFO", f"{name}: {spent}{budget.beside(key, count.value)}; {took}")
+        return tree.returncode, None
 
 
-def _watch(tree, limit):
-    """Wait until the command exits and return None, or until the run is past `limit` instructions, None being no
-    limit, or its count is lost for good, and return the processes running then."""
-    while not tree.wait(READ_STEP):
+def _watch(tree, limit, signals):
+    """Check `signals` after each wait. Return None on exit or the live processes if the count is lost for good
+    or exceeds `limit` instructions (None for no limit)."""
+    while True:
+        exited = tree.wait(READ_STEP)
+        signals.act()
+        if exited:
+            return None
         count = tree.instructions()
         if _past(count, limit) or not count.floor:
             return tree.running()
-    return None
 
 
 def _past(count, limit):
@@ -356,48 +359,105 @@ def _listing(processes):
     return "\n".join(lines)
 
 
+def _stops():
+    # Windows ends processes when their console closes. On Unix, respect nohup's SIG_IGN.
+    if sys.platform == "win32" or signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+        return (_STOP,)
+    return (_STOP, signal.SIGHUP)
+
+
+def _stops_and_ctrl_c():
+    # The run may get Ctrl-C directly, so leave any message to it rather than print a second traceback.
+    return (*_stops(), signal.SIGINT)
+
+
 def _terminated(number, frame):
-    # Once only: a run's processes get the stop signal from every supervisor above them.
-    signal.signal(number, signal.SIG_IGN)
+    # The terminal and each supervisor can signal us. A second SystemExit could interrupt cleanup.
+    for stop in _stops():
+        signal.signal(stop, signal.SIG_IGN)
     raise SystemExit(128 + number)
 
 
 class _Signals:
-    """For the duration, the signals `stops` raise SystemExit, so that the run is killed before this process exits,
-    and SIGINT, when it is not one of them, does what it did."""
+    """Defer `stops` and Ctrl-C until act() or context exit. Raising in the handler could interrupt startup
+    before the supervisor knows which processes to kill."""
 
     def __init__(self, stops):
         self._stops = stops
-        self._arrived = None
+        self._remembering = False
+        self._at_once = False
+        # Keep the first stop's SystemExit and the original frame for each deferred Ctrl-C.
+        self._exit = None
+        self._interrupts = []
+        self._failed = False
 
     def __enter__(self):
-        self._previous = {number: signal.getsignal(number) for number in {*self._stops, signal.SIGINT}}
+        self._previous = {number: signal.getsignal(number) for number in (*self._stops, signal.SIGINT)}
         for number in self._previous:
             signal.signal(number, self._handle)
+        self._remembering = True
         return self
 
-    def __exit__(self, *error):
-        for number, handler in self._previous.items():
-            signal.signal(number, handler)
+    def __exit__(self, kind, error, traceback):
+        # No calls until `try`: CPython could dispatch a signal to the old handler and lose `ending`.
+        self._remembering = False
+        ending = error if self._failed else self._exit
+        stopped = ending is not None and ending is self._exit
+        try:
+            for number, previous in self._previous.items():
+                # Restoring _terminated could interrupt a held script's cleanup with another SystemExit.
+                spent = previous is _terminated and stopped
+                signal.signal(number, signal.SIG_IGN if spent else previous)
+            if ending is None:
+                self.act()
+        finally:
+            # Ctrl-C during handler restoration must not mask a stop or cleanup failure.
+            if ending is not None:
+                raise ending
+
+    def act(self):
+        """Raise SystemExit for a pending stop, otherwise replay each Ctrl-C. Call only when the supervisor
+        can clean up everything it started."""
+        if self._exit is not None:
+            raise self._exit
+        previous = self._previous[signal.SIGINT]
+        interrupt = previous if callable(previous) else signal.default_int_handler
+        while self._interrupts:
+            # Taken all at once: under at_once() the handler takes those that come meanwhile.
+            frames, self._interrupts = self._interrupts, []
+            for frame in frames:
+                interrupt(signal.SIGINT, frame)
 
     @contextlib.contextmanager
-    def waiting(self):
-        """For the duration, the signals wait, and the first that came acts at its end."""
-        self._arrived = []
+    def at_once(self):
+        """Act on pending signals, then on each as it comes. Only for when nothing of the run is left."""
+        self._at_once = True
         try:
+            self.act()
             yield
         finally:
-            arrived, self._arrived = self._arrived, None
-            for number in arrived[:1]:
-                signal.raise_signal(number)
+            self._at_once = False
+
+    def must(self, step):
+        """Return the result of cleanup `step`. Its failure takes precedence over pending signals."""
+        failed, self._failed = self._failed, True
+        done = step()
+        self._failed = failed
+        return done
 
     def _handle(self, number, frame):
         previous = self._previous[number]
-        if self._arrived is not None:
-            self._arrived.append(number)
-        elif number in self._stops:
-            raise SystemExit(128 + number)
-        elif callable(previous):
-            previous(number, frame)
+        if not self._remembering:
+            # An exception from another handler may have left this one in place.
+            signal.signal(number, previous)
+            signal.raise_signal(number)
+            return
+        if number in self._stops:
+            self._exit = self._exit or SystemExit(128 + number)
         elif previous != signal.SIG_IGN:
-            raise KeyboardInterrupt
+            self._interrupts.append(frame)
+        if self._at_once:
+            # Once act() raises, the cleanup on the way out must not be interrupted again.
+            self._at_once = False
+            self.act()
+            self._at_once = True

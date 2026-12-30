@@ -67,13 +67,10 @@ def _measure(command):
 
 def _supervise(command, budget):
     try:
-        return runbudget._supervise(
-            command,
-            budget,
-            name=runbudget._line(command),
-            env=os.environ,
-            stops=runbudget._STOPS,
-        )
+        with runbudget._Signals(runbudget._stops_and_ctrl_c()) as signals:
+            return runbudget._supervise(
+                command, budget, signals, name=runbudget._line(command), env=os.environ
+            )
     except OSError as error:
         # An error about anything but the command is a failure of runbudget's own.
         if error.filename != command[0]:

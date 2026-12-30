@@ -149,7 +149,9 @@ run's own exit code or one of these, of which `hold()` has only 124 and 125:
 
 A run past its budget gets a stop signal (SIGTERM; CTRL_BREAK on Windows) and is
 killed 2 seconds later. Whatever a run leaves behind when it exits is killed
-too. A process that a system service starts for the run is not counted.
+too. On Linux and macOS, sending SIGKILL to runbudget itself can leave the
+command running. Linux can also send SIGKILL when it runs out of memory. A
+process that a system service starts for the run is not counted.
 
 ## GitHub Actions
 

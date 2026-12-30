@@ -106,9 +106,11 @@ class Tree:
     def returncode(self):
         return self.child.returncode
 
-    def start(self, command, cwd, env):
+    def start(self, command, cwd, env, act):
+        """Start `command`, unless `act`, called just before, raises."""
         # Opened on the thread that starts the command, so the command inherits it.
         self._counter = _instruction_counter()
+        act()
         self.child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
         try:
             self._pidfd = os.pidfd_open(self.child.pid)

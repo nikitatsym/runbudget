@@ -189,7 +189,7 @@ class WindowsTraceTest(unittest.TestCase):
             mock.patch.object(_pipe, "Connection") as connection,
             self.assertRaisesRegex(runbudget.Unchecked, "Intel processor has cores of 2 kinds"),
         ):
-            tree.start(["true"], None, {})
+            tree.start(["true"], None, {}, lambda: None)
         connection.assert_not_called()
 
     def refusal(self, command, directory, **env):
