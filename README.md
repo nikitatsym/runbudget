@@ -109,6 +109,10 @@ What makes a count unsteady:
   example `OPENBLAS_NUM_THREADS=1`.
 - macOS and Windows also count the kernel's work for the run, so reading and
   writing many files costs a few percent more or less from run to run.
+- A heavy loop at the top level of a script, outside any function, can cost up
+  to 38% more in one run than in another: Python lays out its tables of names
+  at random on every start. Move the loop into a function or set
+  `PYTHONHASHSEED=0`.
 
 ## Reference
 

@@ -39,7 +39,7 @@ SMALL = 3 * G
 # counts the kernel's work on a thread's behalf, which grows with time and with the switches a crowded machine
 # brings.
 BUSY_SHIFT = 0.03 if WINDOWS else 0.01
-ADDED_SHIFT = 0.03 if WINDOWS else 0.02
+ADDED_SHIFT = 0.03 if WINDOWS else 0.01
 # The longest a test's own subprocess may take.
 PATIENCE = 300
 
@@ -156,6 +156,10 @@ def alive(pid):
 def reports(stderr):
     """{name: instructions} of every run that `stderr` reports."""
     return {match["name"]: int(match["used"]) for match in REPORT.finditer(stderr)}
+
+
+# A loop of C's that takes no memory, so that no step's price hangs on where a block happens to lie.
+STEADY = "import collections, itertools; collections.deque(itertools.repeat(None, {}), 0)"
 
 
 class Scratch(unittest.TestCase):
@@ -586,12 +590,12 @@ class BudgetTest(Scratch):
 
     def test_counts_add_up_over_a_known_loop_and_over_the_processes_of_a_tree(self):
         def loop(count):
-            return f"sum(range({count}))\n"
+            return STEADY.format(count) + "\n"
 
         def tree(count):
-            return f"for _ in range(2):\n    subprocess.run([sys.executable, '-c', 'sum(range({count}))'], check=True)\n"
+            return f"for _ in range(2):\n    subprocess.run([sys.executable, '-c', {STEADY.format(count)!r}], check=True)\n"
 
-        n = 10**7
+        n = 10**8
         base, once, thrice = self.count(loop(0)), self.count(loop(n)), self.count(loop(3 * n))
         work = once - base
         self.assertGreater(work, G / 2)
@@ -600,7 +604,7 @@ class BudgetTest(Scratch):
         self.assertLess(abs((full - bare) / (2 * work) - 1), ADDED_SHIFT, (bare, full, work))
 
     def test_a_busy_machine_leaves_a_count_as_it_is(self):
-        work = "sum(range(12 * 10**6))"
+        work = STEADY.format(2 * 10**8)
         alone = self.count(work)
         # A loop on every processor, started by a process that leaves them, so that none is a child of this one,
         # which supervises.
@@ -622,6 +626,20 @@ class BudgetTest(Scratch):
             while any(map(alive, burners)) and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.assertLess(abs(crowded / alone - 1), BUSY_SHIFT, (alone, crowded))
+
+    # test-skip: `time -l` is macOS's
+    @unittest.skipUnless(sys.platform == "darwin", "`time -l` is macOS's")
+    def test_a_mac_counts_what_time_counts_for_the_same_process(self):
+        """Whatever the work costs this time, both count the same run of it."""
+        used = self.scratch / "used"
+        command = ["/usr/bin/time", "-l", "-o", str(used), sys.executable, "-c", "sum(range(3 * 10**7))"]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(runbudget.run(command, ROOMY, name="job"), 0)
+        own = int(re.search(r"(\d+)\s+instructions retired", used.read_text())[1])
+        # Past the process itself runbudget counts its job and `time`, some 0.03 G.
+        beside = reports(stderr.getvalue())["job"] - own
+        self.assertTrue(0 < beside < own / 100, (own, beside))
 
     def test_many_short_processes_are_stopped_by_what_they_retire_together(self):
         with self.assertRaisesRegex(
