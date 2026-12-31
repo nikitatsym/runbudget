@@ -8,7 +8,7 @@ from collections import namedtuple
 
 import runbudget
 
-# A process of a run, as a breach lists it.
+# CPU time in seconds, or None if access is denied.
 Process = namedtuple("Process", "pid parent cpu command")
 # Instructions counted, why the count is not the run's work, or None when it is, and whether it may prove a breach
 # all the same, as a count that missed part of the run does.
@@ -19,6 +19,12 @@ def log(level, message):
     """One entry on standard error: time, level and message."""
     stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     print(f"{stamp} {level} {message}", file=sys.stderr, flush=True)
+
+
+def left_running(refused):
+    """`refused` holds (pid, name) pairs with names in bytes."""
+    listed = ", ".join(f"{pid} {name.decode(errors='replace')}" for pid, name in refused)
+    return runbudget.Unchecked(f"permission denied when sending SIGKILL. Still running: {listed}")
 
 
 def write_json(path, value):

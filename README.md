@@ -142,14 +142,22 @@ run's own exit code or one of these, of which `hold()` has only 124 and 125:
 | Code | Meaning |
 |---|---|
 | 124 | the run went past its budget |
-| 125 | the run could not be checked |
+| 125 | the run could not be checked or stopped |
 | 126 | the command to run cannot be started |
 | 127 | the command to run is not found |
 | 2 | runbudget's own arguments are wrong |
 
-A run past its budget gets a stop signal (SIGTERM; CTRL_BREAK on Windows) and is
-killed 2 seconds later. Whatever a run leaves behind when it exits is killed
-too. On Linux and macOS, sending SIGKILL to runbudget itself can leave the
+When a run goes over budget or the command exits leaving processes behind,
+runbudget sends SIGTERM (CTRL_BREAK on Windows). After 2 seconds it tries to
+kill any remaining processes.
+
+On Linux and macOS, runbudget may lack permission to send SIGKILL, for example
+to a process running as root under `sudo`. If only such processes remain,
+runbudget lists their PIDs and names. `run()` raises `Unchecked`; `hold()` and
+the command line exit with 125. If the count before cleanup already exceeded
+the budget, the report gives that count as a lower bound, not a final total.
+
+On Linux and macOS, sending SIGKILL to runbudget itself can leave the
 command running. Linux can also send SIGKILL when it runs out of memory. A
 process that a system service starts for the run is not counted.
 

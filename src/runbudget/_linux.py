@@ -19,7 +19,7 @@ import time
 from collections import namedtuple
 
 import runbudget
-from runbudget._common import Count, Process
+from runbudget._common import Count, Process, left_running
 
 _TICK = os.sysconf("SC_CLK_TCK")
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -156,11 +156,11 @@ class Tree:
         ]
 
     def kill(self):
-        """Kill every process of the run, SIGTERM first and SIGKILL to those left GRACE seconds later,
-        reap them, and return the CPU seconds the run used."""
+        """Send SIGTERM, then SIGKILL after GRACE seconds. Raise Unchecked if SIGKILL is denied for every
+        remaining process. Otherwise reap the children and return the run's CPU time in seconds."""
         term_until = time.monotonic() + runbudget.GRACE
         sent = set()
-        empty = False
+        empty = stuck = False
         while True:
             if self.child is not None:
                 self.child.poll()
@@ -181,10 +181,24 @@ class Tree:
                 )
             # SIGCONT lets a stopped process act on its SIGTERM.
             numbers = (signal.SIGTERM, signal.SIGCONT) if now < term_until else (signal.SIGKILL,)
-            for stat in processes:
-                if stat.state != b"Z" and (stat.pid, stat.start, numbers[0]) not in sent:
-                    sent.add((stat.pid, stat.start, numbers[0]))
-                    _signal(stat, numbers)
+            alive = [stat for stat in processes if stat.state != b"Z"]
+            refused = []
+            for stat in alive:
+                for number in numbers:
+                    if (stat.pid, stat.start, number) in sent:
+                        continue
+                    if not _signal(stat, number):
+                        # A process may drop privileges, letting us signal it on the next pass.
+                        refused.append(stat)
+                        break
+                    sent.add((stat.pid, stat.start, number))
+            # A single walk may miss a child we can still kill.
+            if now >= term_until and refused and refused == alive:
+                if stuck:
+                    raise left_running((stat.pid, stat.name) for stat in refused)
+                stuck = True
+            else:
+                stuck = False
             time.sleep(_KILL_STEP)
 
     def close(self):
@@ -326,17 +340,23 @@ def _reaped_cpu():
     return times.children_user + times.children_system
 
 
-def _signal(stat, numbers):
-    """Send `numbers` to the process `stat` describes, never to a later one with its pid."""
+def _signal(stat, number):
+    """Signal the process identified by PID and start time. Return False if permission was denied, True if
+    the signal was sent or the process is gone."""
     pidfd = _unless_gone(os.pidfd_open, stat.pid)
     if pidfd is None:
-        return
+        return True
     try:
         # Alive at this read, the process the pid names now is the one the pidfd holds.
         now = _stat(stat.pid)
-        if now is not None and now.start == stat.start:
-            for number in numbers:
-                _unless_gone(signal.pidfd_send_signal, pidfd, number)
+        if now is None or now.start != stat.start:
+            return True
+        try:
+            _unless_gone(signal.pidfd_send_signal, pidfd, number)
+        except PermissionError:
+            # no-report: kill() goes on to the other processes and names the ones it could not kill in its error
+            return False
+        return True
     finally:
         os.close(pidfd)
 

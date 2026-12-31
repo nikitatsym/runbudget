@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,47 @@ PARENT = """
 child = subprocess.Popen(HANG)
 Path(sys.argv[1]).write_text(str(child.pid))
 child.wait()
+"""
+
+# among.py OUT GO COMMAND...: exiting on a signal or when GO appears closes COMMAND's stdin pipe.
+AMONG = """
+first, asked, last = [
+    subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) for command in (HANG, sys.argv[3:], HANG)
+]
+Path(sys.argv[1]).write_text(f"{asked.pid} {os.getpid()} {first.pid} {last.pid} named")
+while not Path(sys.argv[2]).exists():
+    time.sleep(0.05)
+"""
+
+# stops.py STOPS: an empty file means the handler is ready. Cleanup takes half a second to expose repeat signals.
+COUNTING_STOPS = """
+stops = []
+signal.signal(signal.SIGTERM, lambda number, frame: stops.append(number))
+Path(sys.argv[1]).touch()
+while not stops:
+    time.sleep(0.01)
+time.sleep(0.5)
+Path(sys.argv[1]).write_text(str(len(stops)))
+"""
+
+# refusing.py OUT ARGUMENT...: run the CLI as if it lacked permission to signal the PID in OUT.
+REFUSING = f"""
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+import test_runbudget as tests
+case = tests.MacTest() if sys.platform == "darwin" else tests.LinuxTest()
+case.out = Path(sys.argv[1])
+with case.counting(), case.refusing():
+    sys.exit(tests.command_line.main(sys.argv[2:]))
+"""
+
+# reusing.py REFUSING OUT MADE: after a nested run ends, make a directory at the path of its own and name it in MADE.
+REUSING = """
+show = ["sh", "-c", 'echo "$RUNBUDGET_OUTER"']
+nested = subprocess.run([sys.executable, *sys.argv[1:3], "measure", "--", *show], stdout=subprocess.PIPE, text=True)
+made = Path(nested.stdout.strip().split(os.pathsep)[-1])
+made.mkdir()
+(made / "file").touch()
+Path(sys.argv[3]).write_text(str(made))
 """
 
 # held.py LIMIT MODE OUT ...
@@ -375,6 +417,29 @@ class DecisionTest(unittest.TestCase):
             list(map(repr, chain)), ["OSError('close')", "RuntimeError('kill')", "Unchecked('start')"]
         )
 
+    def test_stop_error_includes_a_breach_only_if_already_proven(self):
+        past = Count(200, None)
+        signalled = FakeTree(past, looks=3)
+        signalled.wait = lambda timeout: signal.raise_signal(runbudget._STOP)
+        broke = (
+            f". The run also exceeded its budget: at least 200 instructions on {KEY}. Its limit of 100 is "
+        )
+        for case, tree, proven in (
+            ("over budget while running", FakeTree(past, looks=3), True),
+            ("over budget at exit", FakeTree(past), True),
+            ("an undercount already over budget", FakeTree(Count(200, "shared"), looks=3), True),
+            ("a count that may be too high", FakeTree(Count(200, "garbled", False), looks=3), False),
+            ("a stop signal", signalled, False),
+            ("only the final count exceeds the limit", FakeTree(Count(5, None), final=past), False),
+        ):
+            tree.kill = mock.Mock(side_effect=runbudget.Unchecked("still running: 7 sh"))
+            with self.subTest(case):
+                with self.assertRaises(runbudget.Unchecked) as caught:
+                    self.supervise(tree, limit={KEY: 100})
+                error = str(caught.exception)
+                self.assertTrue(error.startswith("job: still running: 7 sh"), error)
+                self.assertEqual(broke in error, proven, error)
+
     def test_leftovers_are_reported_after_cleanup_and_a_stop_signal_cuts_the_report_short(self):
         steps, tree = [], FakeTree(Count(5, None))
         tree.running = lambda: [Process(7, 1, 0.0, "left")]
@@ -615,10 +680,152 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("ERROR runbudget counts instructions on x86_64 and arm64", stderr.getvalue())
 
 
+class RefusalTest:
+    """Simulate permission errors and counts so real processes need neither sudo nor hardware counters."""
+
+    # The signals to deny, or None for all.
+    denied = None
+
+    def end_run(self, expected, ending, *command, denied=None, ready=None):
+        """Once the children have started and `ready` (if given) exists, exceed the budget, send SIGTERM to
+        runbudget or let among.py exit. Simulate permission errors only for signals in `denied` (default: all)
+        sent to `command`. Return the error message, the command's PID and the PIDs alive before test cleanup."""
+        self.denied = denied
+        go = self.scratch / "go"
+        for path in (go, self.out):
+            path.unlink(missing_ok=True)
+
+        def instructions(tree):
+            if not (self.out.exists() and self.out.read_text().endswith("named")):
+                return Count(1, None)
+            if ready and not ready.exists():
+                return Count(1, None)
+            if ending == "stopped":
+                signal.raise_signal(signal.SIGTERM)
+            if ending == "exits":
+                go.touch()
+            return Count(2 * G if ending == "past" else 1, None)
+
+        script = [sys.executable, str(self.script("among.py", AMONG)), str(self.out), str(go), *command]
+        tree = runbudget._platform.Tree
+        try:
+            with (
+                self.counting(),
+                self.refusing(),
+                mock.patch.multiple(tree, instructions=instructions, final=lambda tree: Count(2 * G, None)),
+                self.assertRaises(expected) as caught,
+            ):
+                runbudget.run(script, limit={KEY: G}, name="job")
+        finally:
+            pids = list(map(int, self.out.read_text().split()[:-1]))
+            left = [pid for pid in pids if alive(pid)]
+            for pid in left:
+                os.kill(pid, signal.SIGKILL)
+            # On Linux the supervisor must reap any orphans it adopted.
+            while sys.platform == "linux" and runbudget._platform._children(os.getpid()):
+                os.waitpid(-1, 0)
+        return str(caught.exception), pids[0], left
+
+    def is_refused(self, pid, number):
+        """The first PID in `self.out` identifies the command under test."""
+        return str(pid) == self.out.read_text().split()[0] and (self.denied is None or number in self.denied)
+
+    def assert_only_survivor(self, error, refused, left, used=None):
+        broke = rf"\. The run also exceeded its budget: at least {used:_} instructions on " if used else "$"
+        self.assertRegex(
+            error, rf"^job: permission denied when sending SIGKILL\. Still running: {refused} sleep{broke}"
+        )
+        self.assertEqual(left, [refused])
+
+    def test_runbudget_stops_the_other_processes_and_names_the_survivor_in_unchecked(self):
+        for ending in ("past", "stopped", "exits"):
+            with self.subTest(ending), mock.patch.object(runbudget, "GRACE", 0.2):
+                ended = self.end_run(runbudget.Unchecked, ending, "sleep", "600")
+                self.assert_only_survivor(*ended, used=2 * G if ending == "past" else None)
+
+    def test_sigkill_still_stops_the_process_when_sigterm_is_denied(self):
+        denied = {signal.SIGTERM}
+        error, _, left = self.end_run(runbudget.BudgetExceeded, "past", "sleep", "600", denied=denied)
+        self.assertIn("broke its budget", error)
+        self.assertEqual(left, [])
+
+    def test_when_sigcont_is_denied_the_process_gets_one_sigterm_and_time_to_clean_up(self):
+        stops = self.scratch / "stops"
+        command = [sys.executable, str(self.script("stops.py", COUNTING_STOPS)), str(stops)]
+        denied = {signal.SIGCONT}
+        _, _, left = self.end_run(runbudget.BudgetExceeded, "past", *command, denied=denied, ready=stops)
+        self.assertEqual(stops.read_text(), "1")
+        self.assertEqual(left, [])
+
+    def test_children_missed_on_the_first_scan_are_killed_before_reporting_the_survivor(self):
+        looking = "_walk" if sys.platform == "linux" else "_members"
+        look, looks = getattr(runbudget._platform.Tree, looking), itertools.count()
+
+        def missing_once(tree):
+            found = look(tree)
+            return found if next(looks) else [one for one in found if self.is_refused(one[0], None)]
+
+        with (
+            mock.patch.object(runbudget, "GRACE", 0),
+            mock.patch.object(runbudget._platform.Tree, looking, missing_once),
+        ):
+            self.assert_only_survivor(*self.end_run(runbudget.Unchecked, "stopped", "sleep", "600"))
+
+    def test_nested_runs_report_the_surviving_command_and_remove_temporary_directories(self):
+        run = [sys.executable, self.script("refusing.py", REFUSING), self.out, "measure", "--"]
+        command = ["sh", "-c", 'echo $$ > "$0"; exec sleep 600', self.out]
+        report = self.scratch / "report"
+        for runs in (1, 2):
+            with self.subTest(runs=runs):
+                self.out.unlink(missing_ok=True)
+                with report.open("w") as output:
+                    supervisor = subprocess.Popen(
+                        list(map(str, [*run * runs, *command])),
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=output,
+                        env={**os.environ, "PYTHONPATH": str(SRC), "TMPDIR": str(self.scratch)},
+                    )
+                self.addCleanup(supervisor.wait)
+                self.addCleanup(supervisor.kill)
+                self.await_out()
+                refused = int(self.out.read_text())
+                self.addCleanup(os.kill, refused, signal.SIGKILL)
+                supervisor.send_signal(signal.SIGTERM)
+                self.assertEqual(supervisor.wait(PATIENCE), runbudget.UNCHECKED, report.read_text())
+                self.assertRegex(
+                    report.read_text(), rf"denied when sending SIGKILL\. Still running: {refused} sleep\n\Z"
+                )
+                self.assertTrue(alive(refused))
+                self.assertEqual(list(self.scratch.glob("runbudget-*")), [])
+
+    def test_denied_signals_do_not_mask_a_budget_breach_if_the_process_exits_on_its_own(self):
+        leaving = [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(0.5)"]
+        error, _, left = self.end_run(runbudget.BudgetExceeded, "past", *leaving)
+        self.assertIn("broke its budget", error)
+        self.assertEqual(left, [])
+
+
 # test-skip: perf_event_open is Linux's
 @unittest.skipUnless(sys.platform == "linux", "perf_event_open is Linux's")
-class LinuxTest(Scratch):
+class LinuxTest(RefusalTest, Scratch):
     """What Linux's counters read, and the runs it refuses before they start."""
+
+    def counting(self):
+        return mock.patch.object(
+            runbudget._platform, "_instruction_counter", lambda: os.open(os.devnull, os.O_RDONLY)
+        )
+
+    def refusing(self):
+        send = signal.pidfd_send_signal
+
+        def refuse(pidfd, number):
+            held = Path(f"/proc/self/fdinfo/{pidfd}").read_text()
+            if self.is_refused(re.search(r"^Pid:\s+(\d+)$", held, re.MULTILINE)[1], number):
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+            send(pidfd, number)
+
+        return mock.patch.object(signal, "pidfd_send_signal", refuse)
 
     def reading(self, value, enabled, running):
         return b"".join(number.to_bytes(8, sys.byteorder) for number in (value, enabled, running))
@@ -676,10 +883,7 @@ class LinuxTest(Scratch):
     def test_an_exit_code_that_a_sigchld_handler_took_fails_the_run(self):
         previous = signal.signal(signal.SIGCHLD, lambda number, frame: os.waitpid(-1, 0))
         self.addCleanup(signal.signal, signal.SIGCHLD, previous)
-        uncounted = mock.patch.object(
-            runbudget._platform, "_instruction_counter", lambda: os.open(os.devnull, os.O_RDONLY)
-        )
-        with uncounted, self.assertRaisesRegex(runbudget.Unchecked, "took the command's exit code"):
+        with self.counting(), self.assertRaisesRegex(runbudget.Unchecked, "took the command's exit code"):
             runbudget.run(["sh", "-c", "sleep .05; exit 17"], ROOMY)
 
     def test_a_sigchld_handler_that_comes_once_the_exit_code_was_read_does_not_change_it(self):
@@ -716,7 +920,7 @@ class LinuxTest(Scratch):
 
 # test-skip: launchd jobs are macOS's
 @unittest.skipUnless(sys.platform == "darwin", "launchd jobs are macOS's")
-class MacTest(Scratch):
+class MacTest(RefusalTest, Scratch):
     def setUp(self):
         super().setUp()
         self.trees = []
@@ -729,6 +933,28 @@ class MacTest(Scratch):
         patch = mock.patch.object(runbudget._platform, "Tree", Tree)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def counting(self):
+        """A zero initial count would prevent the job from starting the command."""
+        usage = runbudget._platform._usage
+
+        def counting(coalition):
+            fields = usage(coalition)
+            fields[runbudget._platform._CPU_INSTRUCTIONS] += 1
+            return fields
+
+        return mock.patch.object(runbudget._platform, "_usage", counting)
+
+    def refusing(self):
+        kill = runbudget._platform._libc.kill
+
+        def refuse(pid, number):
+            if self.is_refused(pid, number):
+                ctypes.set_errno(errno.EPERM)
+                return -1
+            return kill(pid, number)
+
+        return mock.patch.object(runbudget._platform._libc, "kill", refuse)
 
     def assert_cleaned_up(self):
         """Check that the only run left neither a directory nor a launchd job."""
@@ -756,16 +982,9 @@ class MacTest(Scratch):
         self.assert_cleaned_up()
 
     def test_sighup_just_after_go_leaves_no_process_in_the_coalition(self):
-        platform, usage = runbudget._platform, runbudget._platform._usage
+        platform = runbudget._platform
         command = [sys.executable, str(self.script("command.py", ORPHANING)), str(self.out)]
-
-        def counting(coalition):
-            """A zero count would stop the job before 'go' on Macs without instruction counters."""
-            fields = usage(coalition)
-            fields[platform._CPU_INSTRUCTIONS] += 1
-            return fields
-
-        with mock.patch.object(platform, "_usage", counting):
+        with self.counting():
             self.stop_run(command, "sendall")
         coalition = self.trees[0]._coalition
         left = [pid for pid in platform._all_pids() if platform._coalition(pid) == coalition]
@@ -794,6 +1013,57 @@ class MacTest(Scratch):
         # macOS can list the child first.
         with mock.patch.object(runbudget._platform, "_all_pids", return_value=[child, parent.pid]):
             self.assertEqual([pid for pid, _ in tree._members()], [parent.pid, child])
+
+    def test_top_is_listed_and_stopped_even_when_its_cpu_time_is_unavailable(self):
+        top = ["/usr/bin/top", "-l", "60"]
+        error, _, left = self.end_run(runbudget.BudgetExceeded, "past", *top, denied=())
+        self.assertRegex(error, r"\n +\? +/usr/bin/top\n")
+        self.assertEqual(left, [])
+
+    def test_unexpected_kinfo_proc_size_prevents_the_run_from_starting(self):
+        longer = struct.Struct(runbudget._platform._KINFO_PROC.format + "8x")
+        command = [sys.executable, "-c", f"open({str(self.out)!r}, 'w').close()"]
+        with (
+            mock.patch.object(runbudget._platform, "_KINFO_PROC", longer),
+            self.assertRaisesRegex(runbudget.Unchecked, "returned 648 bytes for kinfo_proc, expected 656"),
+        ):
+            runbudget.run(command, ROOMY)
+        self.assertEqual(self.trees, [])
+        self.assertFalse(self.out.exists())
+
+    def test_runbudget_kills_the_job_if_it_cannot_stop_the_command(self):
+        job, command = [subprocess.Popen(["sleep", "600"]) for _ in range(2)]
+        for process in (job, command):
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+        self.out.write_text(str(command.pid))
+        tree = runbudget._platform.Tree()
+        self.addCleanup(shutil.rmtree, tree._directory)
+        tree._job, tree._coalition = job.pid, runbudget._platform._coalition(job.pid)
+        with (
+            self.refusing(),
+            mock.patch.object(runbudget, "GRACE", 0),
+            mock.patch.object(runbudget._platform, "_all_pids", return_value=[job.pid, command.pid]),
+            self.assertRaisesRegex(runbudget.Unchecked, f"Still running: {command.pid} sleep$"),
+        ):
+            tree._kill()
+        self.assertEqual(job.wait(10), -signal.SIGTERM)
+        self.assertIsNone(command.poll())
+
+    def test_a_new_directory_at_the_path_of_a_finished_nested_run_is_left_alone(self):
+        self.out.write_text("nobody")
+        made = self.scratch / "made"
+        scripts = [self.script("reusing.py", REUSING), self.script("refusing.py", REFUSING)]
+        with (
+            self.counting(),
+            mock.patch.object(runbudget._platform.Tree, "final", lambda tree: Count(1, None)),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            command = [sys.executable, *map(str, [*scripts, self.out, made])]
+            env = {**os.environ, "TMPDIR": str(self.scratch)}
+            self.assertEqual(runbudget.run(command, ROOMY, env=env), 0)
+        self.assertEqual(Path(made.read_text()).parent, self.scratch)
+        self.assertTrue(Path(made.read_text(), "file").exists())
 
     def test_a_mac_that_counts_nothing_stops_the_job_before_its_command_and_leaves_nothing(self):
         usage = runbudget._platform._usage

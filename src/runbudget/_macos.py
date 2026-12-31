@@ -12,6 +12,7 @@ for the run on another's request escapes, and so does a run whose command clears
 """
 
 import ctypes
+import errno
 import json
 import os
 import plistlib
@@ -19,19 +20,24 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import runbudget
-from runbudget._common import Count, Process, read_json, write_json
+from runbudget._common import Count, Process, left_running, read_json, write_json
 
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-_PROC_PIDTBSDINFO = 3
 _PROC_PIDCOALITIONINFO = 20
-_ESRCH = 3
+# CTL_KERN, KERN_PROC, KERN_PROC_PID: sysctl can read root's process details when PROC_PIDTBSDINFO cannot.
+_KERN_PROC_PID = (1, 14, 1)
+# struct kinfo_proc: p_starttime in seconds and microseconds, p_stat, p_comm and e_ppid.
+_KINFO_PROC = struct.Struct("<qi24xB206x17s300xi84x")
+_SZOMB = 5
 # struct coalition_resource_usage, as uint64_t fields.
 _CPU_TIME = 3
 _CPU_INSTRUCTIONS = 31
@@ -47,26 +53,7 @@ _SIGKILL_PATIENCE = 10.0
 _EXIT_PATIENCE = 10.0
 
 
-class _BsdInfo(ctypes.Structure):
-    _fields_ = [
-        ("pbi_flags", ctypes.c_uint32),
-        ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32),
-        ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32),
-        ("ids", ctypes.c_uint32 * 6),
-        ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16),
-        ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32),
-        ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32),
-        ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32),
-        ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64),
-        ("pbi_start_tvusec", ctypes.c_uint64),
-    ]
+_Info = namedtuple("_Info", "start parent name")
 
 
 class _RusageInfo(ctypes.Structure):
@@ -102,7 +89,7 @@ def started(pid):
     """When the process `pid` started, in microseconds, which tells it from a later process with its pid; None
     when it does not run."""
     info = _info(pid)
-    return None if info is None else info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    return None if info is None else info.start
 
 
 class Tree:
@@ -110,6 +97,8 @@ class Tree:
     of the runs held below it."""
 
     def __init__(self):
+        # Check the size of kinfo_proc before starting a command we might not be able to stop.
+        _info(os.getpid())
         self._outer = [Path(path) for path in os.environ.get(_OUTER, "").split(os.pathsep) if path]
         self._directory = Path(tempfile.mkdtemp(prefix="runbudget-"))
         (self._directory / "coalitions").mkdir()
@@ -253,7 +242,7 @@ class Tree:
     def running(self):
         jobs = self._jobs()
         return [
-            Process(pid, info.pbi_ppid, _cpu(pid), _command(pid, info))
+            Process(pid, info.parent, _cpu(pid), _command(pid, info))
             for pid, info in self._members()
             if pid not in jobs
         ]
@@ -381,8 +370,8 @@ class Tree:
         return used
 
     def _members(self):
-        """Live processes in the run's coalitions as (pid, BSD info), oldest first. Stopping a child first could
-        start cleanup in its parent just before SIGTERM interrupts it."""
+        """Live (pid, _Info) pairs in the run's coalitions, oldest first. If a child exits first, its parent
+        may start cleanup just before SIGTERM interrupts it."""
         coalitions = {self._coalition, *(registration["coalition"] for registration in self._below())}
         members = []
         for pid in _all_pids():
@@ -391,14 +380,15 @@ class Tree:
             info = _info(pid)
             if info is not None:
                 members.append((pid, info))
-        return sorted(members, key=lambda member: (member[1].pbi_start_tvsec, member[1].pbi_start_tvusec))
+        return sorted(members, key=lambda member: member[1].start)
 
     def _kill(self):
-        """Send SIGTERM to all but the jobs, then SIGKILL to survivors after GRACE seconds. Wait for the jobs
-        too: each exits after its command, and a job that just got 'go' may still start one."""
+        """Send SIGTERM to all but the jobs, then SIGKILL after GRACE seconds. Wait for the jobs too: a job
+        that just got 'go' may still start a command. If SIGKILL is denied for all remaining non-job processes,
+        end the jobs and raise Unchecked."""
         term_until = time.monotonic() + runbudget.GRACE
         sent = set()
-        empty = False
+        empty = stuck = False
         while True:
             members = self._members()
             if not members:
@@ -412,17 +402,34 @@ class Tree:
             if now > term_until + _SIGKILL_PATIENCE:
                 raise RuntimeError(
                     f"{len(members)} processes still running {_SIGKILL_PATIENCE:g} s after the SIGKILL deadline: "
-                    + ", ".join(f"{pid} {info.pbi_comm.decode(errors='replace')}" for pid, info in members)
+                    + ", ".join(f"{pid} {info.name.decode(errors='replace')}" for pid, info in members)
                 )
             numbers = (signal.SIGTERM, signal.SIGCONT) if now < term_until else (signal.SIGKILL,)
             # A nested run may register its job while we list the members.
             jobs = self._jobs()
-            for pid, info in members:
-                if pid in jobs:
-                    continue
-                if (pid, info.pbi_start_tvsec, info.pbi_start_tvusec, numbers[0]) not in sent:
-                    sent.add((pid, info.pbi_start_tvsec, info.pbi_start_tvusec, numbers[0]))
-                    _signal(pid, info, numbers)
+            alive = [(pid, info) for pid, info in members if pid not in jobs]
+            refused = []
+            for pid, info in alive:
+                for number in numbers:
+                    if (pid, info.start, number) in sent:
+                        continue
+                    if not _signal(pid, info, number):
+                        # A process may drop privileges, letting us signal it on the next pass.
+                        refused.append((pid, info))
+                        break
+                    sent.add((pid, info.start, number))
+            # A single scan may miss a child we can still kill.
+            if now >= term_until and refused and refused == alive:
+                if stuck:
+                    waiting = [(pid, info) for pid, info in members if pid in jobs]
+                    if not waiting:
+                        raise left_running((pid, info.name) for pid, info in refused)
+                    # A job waits for its command even if we cannot stop it. After SIGKILL it could not clean up.
+                    for pid, info in waiting:
+                        _signal(pid, info, signal.SIGTERM)
+                stuck = True
+            else:
+                stuck = False
             time.sleep(_KILL_STEP)
 
 
@@ -449,7 +456,7 @@ def _used(coalition, before, now):
 def _gone(what):
     """None, when the call `what` failed because its process or coalition is gone; OSError otherwise."""
     number = ctypes.get_errno()
-    if number != _ESRCH:
+    if number != errno.ESRCH:
         raise OSError(number, f"{what}: {os.strerror(number)}")
     return None
 
@@ -488,22 +495,33 @@ def _usage(coalition):
 
 
 def _info(pid):
-    """The BSD info of the process `pid`, or None once it is gone or a zombie."""
-    info = _BsdInfo()
-    if (
-        _libc.proc_pidinfo(
-            pid, _PROC_PIDTBSDINFO, ctypes.c_uint64(0), ctypes.byref(info), ctypes.sizeof(info)
+    """Return _Info for a live process, None for a zombie or a missing PID."""
+    name = (ctypes.c_int * 4)(*_KERN_PROC_PID, pid)
+    found = ctypes.create_string_buffer(_KINFO_PROC.size)
+    size = ctypes.c_size_t(_KINFO_PROC.size)
+    if _libc.sysctl(name, len(name), found, ctypes.byref(size), None, ctypes.c_size_t(0)):
+        number = ctypes.get_errno()
+        raise OSError(number, f"sysctl(kern.proc.pid.{pid}): {os.strerror(number)}")
+    # For a missing pid, sysctl returns zero bytes rather than ESRCH.
+    if not size.value:
+        return None
+    if size.value != _KINFO_PROC.size:
+        raise runbudget.Unchecked(
+            f"cannot identify processes safely: macOS returned {size.value} bytes for kinfo_proc, "
+            f"expected {_KINFO_PROC.size}"
         )
-        > 0
-    ):
-        return info
-    return _gone(f"proc_pidinfo({pid}, PROC_PIDTBSDINFO)")
+    seconds, microseconds, status, command, parent = _KINFO_PROC.unpack(found)
+    if status == _SZOMB:
+        return None
+    return _Info(seconds * 1_000_000 + microseconds, parent, command.partition(b"\0")[0])
 
 
 def _cpu(pid):
-    """The CPU seconds the process `pid` has used, or 0 once it is gone."""
+    """CPU time in seconds, 0 if the process is gone or None if access is denied."""
     usage = _RusageInfo()
     if _libc.proc_pid_rusage(pid, 0, ctypes.byref(usage)):
+        if ctypes.get_errno() == errno.EPERM:
+            return None
         return _gone(f"proc_pid_rusage({pid})") or 0.0
     return (usage.ri_user_time + usage.ri_system_time) * _TICK
 
@@ -512,17 +530,17 @@ def _command(pid, info):
     path = ctypes.create_string_buffer(4096)
     if _libc.proc_pidpath(pid, path, ctypes.sizeof(path)) > 0:
         return path.value.decode(errors="replace")
-    return f"[{info.pbi_comm.decode(errors='replace')}]"
+    return f"[{info.name.decode(errors='replace')}]"
 
 
-def _signal(pid, info, numbers):
-    """Send `numbers` to `pid` while it is still the process `info` describes."""
+def _signal(pid, info, number):
+    """Check the start time before signalling `pid`. Return False if permission was denied, True if the signal
+    was sent or the process is gone."""
     now = _info(pid)
-    if now is None or (now.pbi_start_tvsec, now.pbi_start_tvusec) != (
-        info.pbi_start_tvsec,
-        info.pbi_start_tvusec,
-    ):
-        return
-    for number in numbers:
-        if _libc.kill(pid, number):
-            _gone(f"kill({pid}, {number})")
+    if now is None or now.start != info.start:
+        return True
+    if _libc.kill(pid, number):
+        if ctypes.get_errno() == errno.EPERM:
+            return False
+        _gone(f"kill({pid}, {number})")
+    return True

@@ -60,8 +60,8 @@ class BudgetExceeded(RuntimeError):
 
 
 class Unchecked(RuntimeError):
-    """A run could not be checked: it has no number for this platform, nothing counts instructions here, or the
-    count is not the run's whole work."""
+    """The run could not be checked or stopped, for example because the budget for this platform is missing,
+    the instruction count is incomplete or runbudget lacks permission to kill a process."""
 
 
 def platform_key():
@@ -122,7 +122,7 @@ def run(command, budget=None, *, limit=None, percent=PERCENT, extra=EXTRA, name=
     is looked for in the PATH of `env`, or from `cwd` when it is a relative path. OSError says why it could not be
     started: FileNotFoundError when it was not found, and on Windows a batch file starts only through `cmd /c`. What
     it leaves running when it exits is killed. BudgetExceeded says what a run went past, Unchecked why it could not
-    be checked; both and the report on standard error call it `name`, by default its command line.
+    be checked or stopped; both and the report on standard error call it `name`, by default its command line.
 
     Call run() from the main thread. If this process receives SIGTERM or SIGHUP (CTRL_BREAK on Windows), run()
     kills the run and raises SystemExit even if Ctrl-C arrives too. If killing the run or releasing its resources
@@ -280,15 +280,22 @@ def _supervise(command, budget, signals, *, name, env, cwd=None):
     started = time.monotonic()
     wall = None
     tree = _platform.Tree()
+    broke = ""
     try:
         tree.start(command, cwd, env, signals.act)
-        stopped = _watch(tree, limit, signals)
+        stopped, seen = _watch(tree, limit, signals)
         wall = time.monotonic() - started
+        if _past(seen, limit):
+            # If kill() fails, there is no final count, but this reading can still prove a breach.
+            broke = (
+                f". The run also exceeded its budget: at least {seen.value:_} instructions on {key}. "
+                f"{budget.advice(key)}"
+            )
         left = tree.running() if stopped is None else None
     finally:
         # Always close the tree. The last cleanup failure takes precedence and chains earlier errors.
         try:
-            cpu = signals.must(tree.kill)
+            cpu = signals.must(lambda: _kill(tree, name, broke))
             count = None if wall is None else tree.final()
         finally:
             signals.must(tree.close)
@@ -317,17 +324,24 @@ def _supervise(command, budget, signals, *, name, env, cwd=None):
         return tree.returncode, None
 
 
+def _kill(tree, name, broke):
+    try:
+        return tree.kill()
+    except Unchecked as error:
+        raise Unchecked(f"{name}: {error}{broke}") from error
+
+
 def _watch(tree, limit, signals):
-    """Check `signals` after each wait. Return None on exit or the live processes if the count is lost for good
-    or exceeds `limit` instructions (None for no limit)."""
+    """Return (None, count) if the command exited, or (live processes, count) if the count proves a budget
+    breach or can no longer be trusted as a lower bound."""
     while True:
         exited = tree.wait(READ_STEP)
         signals.act()
-        if exited:
-            return None
         count = tree.instructions()
+        if exited:
+            return None, count
         if _past(count, limit) or not count.floor:
-            return tree.running()
+            return tree.running(), count
 
 
 def _past(count, limit):
@@ -352,7 +366,8 @@ def _listing(processes):
     stack = [(0, process) for process in reversed(below.get(None, []))]
     while stack:
         depth, process = stack.pop()
-        lines.append(f"{process.cpu:8.1f}  {'  ' * depth}{process.command[:SHOWN_COMMAND]}")
+        cpu = "?" if process.cpu is None else f"{process.cpu:.1f}"
+        lines.append(f"{cpu:>8}  {'  ' * depth}{process.command[:SHOWN_COMMAND]}")
         stack += [(depth + 1, child) for child in reversed(below.get(process.pid, []))]
     if len(lines) > SHOWN_PROCESSES:
         lines[SHOWN_PROCESSES:] = [f"... and {len(lines) - SHOWN_PROCESSES} more"]
