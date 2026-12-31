@@ -12,8 +12,8 @@ runbudget windows install --user USER
 runbudget windows uninstall
     Remove it; as an administrator.
 
-Reports go to standard error. The exit code is COMMAND's, 124 past the budget, 125 when the run could not be checked,
-126 when COMMAND cannot be started, 127 when it is not found.
+Reports go to standard error. The exit code is COMMAND's, 124 past the budget, 125 when the run could not be checked
+or stopped, 126 when COMMAND cannot be started, 127 when it is not found.
 """
 
 import argparse

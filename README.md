@@ -12,6 +12,7 @@ A run is either counted or fails, saying why.
 performance and efficient, under Linux or Windows; in a virtual machine or
 container that hides the processor's counter, which includes all of GitHub's
 Macs. Windows needs [a helper](#windows), installed once by an administrator.
+On [Linux](#linux), keep `sudo` out of the command you measure or check.
 
 **What it does not see.** Work on a GPU is not counted. Waiting takes no
 instructions: a run that got slower because of the network, a `sleep`, a queue,
@@ -193,7 +194,18 @@ Which runners count, as tried in December 2026:
 
 It needs `kernel.perf_event_paranoid` at 2 or lower, or `CAP_PERFMON`
 (`CAP_SYS_ADMIN` where Debian's kernel sets it to 3). Docker's default profile
-asks for the capability in any case: `docker run --cap-add PERFMON`.
+asks for the capability in any case: `docker run --cap-add PERFMON`. For each
+CPU a run takes a file descriptor and at least 36 KB of locked memory.
+
+When a process gains privileges on starting a program or runs a file it
+cannot read, Linux stops counting it and everything it starts from then on.
+Even `ping` or a helper such as `newuidmap` in rootless Podman can trigger
+this. runbudget tries to stop the whole run. It reports the run as unchecked
+(125) unless the partial count already proves a budget breach.
+
+If the work needs root, start runbudget itself as root instead of using
+`sudo` inside the run. The whole command then runs as root, so do this only
+if you trust all of it.
 
 ### macOS
 

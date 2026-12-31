@@ -2,12 +2,15 @@
 
 The supervisor opens one hardware counter of user-space instructions on the thread that starts the command:
 inherited by everything below it and enabled by the command's exec, so the supervisor's own work never counts.
+On exec, the kernel can detach the counter if the process gains privileges or cannot read the executable.
+The supervisor checks perf records for this loss, which the instruction count alone cannot show.
 It is the run's child subreaper, so it finds the run's orphans among its own children, which is why it supervises
 only from a process that has no children of its own.
 """
 
 import ctypes
 import errno
+import mmap
 import os
 import platform
 import select
@@ -17,6 +20,7 @@ import subprocess
 import threading
 import time
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 
 import runbudget
 from runbudget._common import Count, Process, left_running
@@ -31,16 +35,41 @@ _PERF_COUNT_HW_INSTRUCTIONS = 1
 _PERF_FORMAT_TIMES = 1 | 2  # total time enabled, total time running
 # disabled, inherit, exclude_kernel, exclude_hv, enable_on_exec
 _PERF_FLAGS = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 6 | 1 << 12
+_PERF_TYPE_SOFTWARE = 1
+_PERF_COUNT_SW_DUMMY = 9
+_PERF_SAMPLE_TIME = 4
+# inherit, exclude_kernel, exclude_hv, mmap, comm, task, watermark, sample_id_all
+_PERF_RECORD_FLAGS = 1 << 1 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 13 | 1 << 14 | 1 << 18
+_PERF_RECORD_MMAP, _PERF_RECORD_LOST, _PERF_RECORD_COMM, _PERF_RECORD_EXIT = 1, 2, 3, 4
+_PERF_RECORD_MISC_COMM_EXEC = 1 << 13
 _PERF_FLAG_FD_CLOEXEC = 8
 _PERF_PARANOID = "/proc/sys/kernel/perf_event_paranoid"
 _PMUS = "/sys/bus/event_source/devices"
 _KILL_STEP = 0.02
 _SIGKILL_PATIENCE = 10.0
-# perf_event_attr in its first published size, 64 bytes, with type, size, config, sample period, sample
-# type, read format and flags; the fields left out are zero.
-_ATTR = struct.Struct("IIQQQQQ16x")
+# Original 64-byte perf_event_attr: type, size, config, sample period, sample type, read format, flags, wakeup.
+_ATTR = struct.Struct("IIQQQQQI12x")
 # A counter's value with the times it was enabled and running, in nanoseconds.
 _READING = struct.Struct("QQQ")
+# Ring sizes must be powers of two in pages. Concurrent runs share the user's perf memory allowance.
+_RING = max(32 * 1024, mmap.PAGESIZE)
+# In the metadata page, data_head is the kernel's write position and data_tail is ours to advance.
+_ENDS = struct.Struct("QQ")
+_ENDS_AT = 1024
+_TAIL_AT = 1032
+# After the header: pid, tid for COMM and MMAP; pid, ppid, tid for EXIT. LOST has no process ID.
+_RECORD = struct.Struct("IHHIII")
+_QUAD = struct.Struct("Q")
+# Allow PATH_MAX plus overhead for an MMAP record when checking for possible overflow.
+_LONGEST_RECORD = 4096 + 128
+_DROPPED = "runbudget cannot verify the count because process records may be missing"
+_EVERY_CPU = range(1 << 14)
+_NEEDED = (
+    "A run needs a file descriptor (`ulimit -n`) and locked memory (kernel.perf_event_mlock_kb, `ulimit -l`) for "
+    "each CPU: raise the limit or try fewer runs at once"
+)
+_fence_lock = threading.Lock()
+_fence_lock.acquire()
 # `start`, ticks after boot, tells a process from a later one that reuses its pid.
 _Stat = namedtuple("_Stat", "pid parent state cpu name start")
 
@@ -101,6 +130,11 @@ class Tree:
         self.child = None
         self._pidfd = None
         self._counter = None
+        self._rings = []
+        self._late = []
+        self._newest = 0
+        self._starting = {}
+        self._lost = None
 
     @property
     def returncode(self):
@@ -108,22 +142,35 @@ class Tree:
 
     def start(self, command, cwd, env, act):
         """Start `command`, unless `act`, called just before, raises."""
-        # Opened on the thread that starts the command, so the command inherits it.
         self._counter = _instruction_counter()
+        for cpu in _cpus():
+            try:
+                self._rings.append(_Ring(cpu))
+            except OSError as error:
+                self._release()
+                raise runbudget.Unchecked(
+                    f"cannot open the perf buffer for CPU {cpu}: {error}. {_NEEDED}"
+                ) from error
         act()
-        self.child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
         try:
+            self.child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
             self._pidfd = os.pidfd_open(self.child.pid)
         except OSError as error:
-            raise runbudget.Unchecked(
-                f"the run's process {self.child.pid} cannot be watched: {error}"
-            ) from error
+            self._release()
+            if self.child is not None:
+                raise runbudget.Unchecked(
+                    f"the run's process {self.child.pid} cannot be watched: {error}"
+                ) from error
+            if error.errno == errno.EMFILE:
+                raise runbudget.Unchecked(f"cannot start the command: {error}. {_NEEDED}") from error
+            raise
         self._exit = select.poll()
-        self._exit.register(self._pidfd, select.POLLIN)
+        for descriptor in (self._pidfd, *(ring.descriptor for ring in self._rings)):
+            self._exit.register(descriptor, select.POLLIN)
 
     def wait(self, timeout):
-        """Whether the command exits within `timeout` seconds."""
-        if not self._exit.poll(timeout * 1000):
+        """Wait up to `timeout` seconds. Return True if the command exited, False on timeout or perf activity."""
+        if self._pidfd not in dict(self._exit.poll(timeout * 1000)):
             return False
         try:
             # Not Popen.wait(), which gives 0 for an exit code that something else took.
@@ -134,19 +181,52 @@ class Tree:
                 "command's exit code"
             ) from error
         self.child.returncode = os.waitstatus_to_exitcode(status)
+        # The next pass judges the records this one defers. If kill() fails, only that pass is left.
+        self._look()
         return True
 
     def instructions(self):
         """The instructions the run has retired so far."""
+        self._look()
         try:
             reading = os.read(self._counter, _READING.size)
         except OSError as error:
             raise runbudget.Unchecked(f"the run's instruction counter cannot be read: {error}") from error
-        return count(reading)
+        return Count(count(reading).value, self._lost, lost=True) if self._lost else count(reading)
 
     def final(self):
         """The instructions the run retired, once all of its processes have exited."""
+        # The second pass in instructions() handles any records this pass defers.
+        self._look()
+        if self._lost is None and any(ring.full for ring in self._rings):
+            self._lost = _DROPPED
         return self.instructions()
+
+    def _look(self):
+        """When perf detaches on exec, it reports EXIT before the program maps any code."""
+        records = self._late
+        # Free space in every ring before spending time parsing records.
+        for data in [ring.read() for ring in self._rings]:
+            records += _records(data)
+        # A dropped MMAP can make a normal exit look like a detached counter.
+        if self._lost is None and any(record[1] == _PERF_RECORD_LOST for record in records):
+            self._lost = _DROPPED
+        records.sort()
+        # Defer new timestamps for one pass: a process can switch to a CPU whose ring we already read.
+        until = self._newest
+        self._late = [record for record in records if record[0] > until]
+        if records:
+            self._newest = records[-1][0]
+        for _, kind, process, program in records[: len(records) - len(self._late)]:
+            if kind == _PERF_RECORD_COMM:
+                self._starting[process] = program
+                continue
+            program = self._starting.pop(process, None)
+            if program is not None and kind == _PERF_RECORD_EXIT and self._lost is None:
+                self._lost = (
+                    f"Linux stopped counting instructions at {program} (the process may have gained privileges "
+                    "or lacked read permission on the executable)"
+                )
 
     def running(self):
         return [
@@ -205,8 +285,17 @@ class Tree:
         _prctl(_PR_SET_CHILD_SUBREAPER, ctypes.c_ulong(self._was_subreaper))
         if self._pidfd is not None:
             os.close(self._pidfd)
+        self._release()
+
+    def _release(self):
+        """Close the counter and the rings. After a failed start kill() needs their descriptors to look for
+        processes."""
+        for ring in self._rings:
+            ring.close()
+        self._rings.clear()
         if self._counter is not None:
             os.close(self._counter)
+            self._counter = None
 
     def _walk(self):
         """Every process of the run, each after its parent. Reaps the exited orphans this process adopted,
@@ -229,6 +318,92 @@ class Tree:
             found.append(stat)
             stack += [(below, pid) for below in _children(pid)]
         return found
+
+
+class _Ring:
+    """A per-CPU perf buffer for this thread and the descendants that inherit its event."""
+
+    def __init__(self, cpu):
+        self.full = False
+        attr = _ATTR.pack(
+            _PERF_TYPE_SOFTWARE,
+            _ATTR.size,
+            _PERF_COUNT_SW_DUMMY,
+            0,
+            _PERF_SAMPLE_TIME,
+            0,
+            _PERF_RECORD_FLAGS,
+            _RING // 4,
+        )
+        self.descriptor = _perf_event_open(attr, cpu)
+        if self.descriptor < 0:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+        try:
+            self._memory = mmap.mmap(self.descriptor, mmap.PAGESIZE + _RING, trackfd=False)
+        except OSError:
+            os.close(self.descriptor)
+            raise
+
+    def read(self):
+        """Return new records. `full` flags possible loss after the last batch, even on an empty read.
+
+        The kernel can report LOST only when it has room to write another record.
+        """
+        head, tail = _ENDS.unpack_from(self._memory, _ENDS_AT)
+        if head == tail:
+            return b""
+        # perf_event.h: a barrier between loading data_head and the records, another before storing data_tail.
+        _fence()
+        self.full = _RING - (head - tail) < _LONGEST_RECORD
+        start = tail % _RING
+        end = start + head - tail
+        data = self._memory[mmap.PAGESIZE + start : mmap.PAGESIZE + min(end, _RING)]
+        if end > _RING:
+            data += self._memory[mmap.PAGESIZE : mmap.PAGESIZE + end - _RING]
+        _fence()
+        _QUAD.pack_into(self._memory, _TAIL_AT, head)
+        return data
+
+    def close(self):
+        self._memory.close()
+        os.close(self.descriptor)
+
+
+def _records(data):
+    """Yield time, type, PID (undefined for LOST) and name (exec only) for the records used by the supervisor."""
+    at = 0
+    while at < len(data):
+        kind, misc, size, process, _, third = _RECORD.unpack_from(data, at)
+        time_at = at + size - _QUAD.size
+        program = None
+        if kind == _PERF_RECORD_COMM and misc & _PERF_RECORD_MISC_COMM_EXEC:
+            program = data[at + 16 : time_at].rstrip(b"\0").decode(errors="replace")
+        at += size
+        # The thread that calls exec takes the process ID, so only its EXIT can match the exec.
+        exited = kind == _PERF_RECORD_EXIT and third == process
+        if exited or program is not None or kind in (_PERF_RECORD_MMAP, _PERF_RECORD_LOST):
+            yield *_QUAD.unpack_from(data, time_at), kind, process, program
+
+
+def _fence():
+    """Keep memory accesses on opposite sides of the lock operations in order, even on Arm."""
+    _fence_lock.release()
+    _fence_lock.acquire()
+
+
+def _cpus():
+    """Find CPUs the command could switch to without changing the supervisor's affinity."""
+
+    def widen():
+        os.sched_setaffinity(0, _EVERY_CPU)
+        return os.sched_getaffinity(0)
+
+    with ThreadPoolExecutor(1) as another_thread:
+        try:
+            return another_thread.submit(widen).result()
+        except OSError as error:
+            raise runbudget.Unchecked(f"cannot find the CPUs the command could switch to: {error}") from error
 
 
 def count(reading):
@@ -254,16 +429,9 @@ def _instruction_counter():
     if _PERF_EVENT_OPEN is None:
         raise runbudget.Unchecked(f"runbudget does not know perf_event_open's number on {platform.machine()}")
     attr = _ATTR.pack(
-        _PERF_TYPE_HARDWARE, _ATTR.size, _PERF_COUNT_HW_INSTRUCTIONS, 0, 0, _PERF_FORMAT_TIMES, _PERF_FLAGS
+        _PERF_TYPE_HARDWARE, _ATTR.size, _PERF_COUNT_HW_INSTRUCTIONS, 0, 0, _PERF_FORMAT_TIMES, _PERF_FLAGS, 0
     )
-    fd = _libc.syscall(
-        ctypes.c_long(_PERF_EVENT_OPEN),
-        attr,
-        ctypes.c_long(0),  # this thread
-        ctypes.c_long(-1),  # on any CPU
-        ctypes.c_long(-1),  # in no group
-        ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC),
-    )
+    fd = _perf_event_open(attr, -1)  # on any CPU
     if fd >= 0:
         return fd
     number = ctypes.get_errno()
@@ -275,6 +443,18 @@ def _instruction_counter():
         "kernel.perf_event_paranoid above 2 for a process without CAP_PERFMON (or CAP_SYS_ADMIN, which "
         "Debian's level 3 asks for); a container whose seccomp profile or runtime refuses perf_event_open; a "
         "machine, virtual machine or container without a hardware instruction counter (ENOENT)."
+    )
+
+
+def _perf_event_open(attr, cpu):
+    """Open a perf event on this thread. On failure return -1 and leave errno in ctypes."""
+    return _libc.syscall(
+        ctypes.c_long(_PERF_EVENT_OPEN),
+        attr,
+        ctypes.c_long(0),  # this thread
+        ctypes.c_long(cpu),
+        ctypes.c_long(-1),  # in no group
+        ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC),
     )
 
 

@@ -10,9 +10,8 @@ import runbudget
 
 # CPU time in seconds, or None if access is denied.
 Process = namedtuple("Process", "pid parent cpu command")
-# Instructions counted, why the count is not the run's work, or None when it is, and whether it may prove a breach
-# all the same, as a count that missed part of the run does.
-Count = namedtuple("Count", "value problem floor", defaults=(True,))
+# Even with a problem, a lower bound (floor) can prove a breach. If lost, no later reading can clear the problem.
+Count = namedtuple("Count", "value problem floor lost", defaults=(True, False))
 
 
 def log(level, message):

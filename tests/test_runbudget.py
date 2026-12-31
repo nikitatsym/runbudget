@@ -11,6 +11,7 @@ import errno
 import io
 import itertools
 import json
+import mmap
 import os
 import re
 import shutil
@@ -28,6 +29,9 @@ from unittest import mock
 import runbudget
 from runbudget import __main__ as command_line
 from runbudget._common import Count, Process
+
+if sys.platform != "win32":
+    import resource
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 WINDOWS = os.name == "nt"
@@ -371,9 +375,18 @@ class DecisionTest(unittest.TestCase):
 
     def test_a_count_that_is_not_the_runs_whole_work_passes_no_run_and_breaks_one_only_as_a_floor(self):
         whole, floor, loose = Count(200, None), Count(200, "shared"), Count(200, "garbled", False)
+        lost = Count(200, "sudo", lost=True)
         for case, tree, limit, error, message in (
             ("short of the limit", FakeTree(floor), 200, runbudget.Unchecked, "^job: shared, so"),
             ("past it all the same", FakeTree(floor), 199, runbudget.BudgetExceeded, "^job broke its budget"),
+            ("lost at the limit", FakeTree(lost), 200, runbudget.Unchecked, "^job: sudo, so"),
+            (
+                "counter lost over budget",
+                FakeTree(lost, looks=3),
+                199,
+                runbudget.BudgetExceeded,
+                "^job broke its budget",
+            ),
             ("may be too high", FakeTree(loose, looks=3), 100, runbudget.Unchecked, "^job: garbled, so"),
             ("so at the end", FakeTree(whole, loose, looks=3), 100, runbudget.Unchecked, "^job: garbled, so"),
         ):
@@ -381,10 +394,13 @@ class DecisionTest(unittest.TestCase):
                 self.supervise(tree, limit={KEY: limit})
 
     def test_a_run_whose_count_is_lost_is_stopped_at_once_and_one_not_counted_yet_goes_on(self):
-        lost = FakeTree(Count(5, "garbled", False), looks=1000)
-        with self.assertRaisesRegex(runbudget.Unchecked, "^job: garbled, so the run was stopped unchecked$"):
-            self.supervise(lost, limit={KEY: G})
-        self.assertEqual(lost.looks, 999)
+        for count in (Count(5, "garbled", False), Count(5, "sudo", lost=True), Count(0, "sudo", lost=True)):
+            with self.subTest(count):
+                tree = FakeTree(count, looks=1000)
+                expected = f"^job: {count.problem}, so the run was stopped unchecked$"
+                with self.assertRaisesRegex(runbudget.Unchecked, expected):
+                    self.supervise(tree, limit={KEY: G})
+                self.assertEqual(tree.looks, 999)
         self.supervise(FakeTree(Count(0, "nothing yet"), Count(5, None), looks=3), limit={KEY: G})
 
     def test_a_count_is_read_every_tenth_of_a_second_at_least_however_far_the_limit(self):
@@ -844,13 +860,148 @@ class LinuxTest(RefusalTest, Scratch):
         self.assertEqual(runbudget._platform.count(self.reading(5, 100, 100)), Count(5, None))
 
     def test_a_counter_shared_with_other_perf_users_falls_short(self):
-        value, problem, _ = runbudget._platform.count(self.reading(5, 100, 99))
-        self.assertEqual(value, 5)
-        self.assertIn("counted for 99.0000% of the time its processes ran: the counter was shared", problem)
+        count = runbudget._platform.count(self.reading(5, 100, 99))
+        self.assertEqual(count.value, 5)
+        self.assertIn(
+            "counted for 99.0000% of the time its processes ran: the counter was shared", count.problem
+        )
 
     def test_a_short_read_or_nothing_counted_falls_short(self):
         self.assertIn("read 16 bytes", runbudget._platform.count(self.reading(5, 100, 100)[:16]).problem)
         self.assertIn("counted nothing", runbudget._platform.count(self.reading(0, 100, 100)).problem)
+
+    def counting_anywhere(self):
+        """Linux detaches the software task clock on the same execs as the hardware instruction counter."""
+        clock = {"_PERF_TYPE_HARDWARE": 1, "_PERF_COUNT_HW_INSTRUCTIONS": 1} if UNCOUNTED else {}
+        return mock.patch.multiple(runbudget._platform, **clock) if clock else contextlib.nullcontext()
+
+    def confine(self, cpu):
+        self.addCleanup(os.sched_setaffinity, 0, os.sched_getaffinity(0))
+        os.sched_setaffinity(0, {cpu})
+
+    def run_shell(self, mode, script, before=""):
+        """Run `before` in the Python parent, then `script` in a copy of sh with permissions `mode`."""
+        shell = self.scratch / "copied-shell"
+        if not shell.exists():
+            shutil.copyfile(shutil.which("sh"), shell)
+        shell.chmod(mode)
+        start = f"import os, signal, subprocess, sys\n{before}\nsubprocess.run(sys.argv[1:])"
+        with contextlib.redirect_stderr(io.StringIO()), self.counting_anywhere():
+            return runbudget.run([sys.executable, "-c", start, shell, "-c", script], ROOMY, name="job")
+
+    def assert_lost(self, *arguments, end="(is not checked|was stopped unchecked)"):
+        # An execute-only shell triggers the same counter loss as sudo unless the user can still read it.
+        with self.assertRaisesRegex(
+            runbudget.Unchecked,
+            f"^job: Linux stopped counting instructions at copied-shell .*, so the run {end}$",
+        ):
+            self.run_shell(0o111, *arguments)
+
+    def test_an_unreadable_shell_fails_the_run_even_for_a_no_op(self):
+        for script in (":", "i=0; while [ $i -lt 9999 ]; do i=$((i + 1)); done"):
+            with self.subTest(script):
+                self.assert_lost(script)
+                self.assertEqual(self.run_shell(0o755, script), 0)
+
+    def test_counter_loss_fails_the_run_after_a_cpu_affinity_change(self):
+        cpus = sorted(os.sched_getaffinity(0))
+        self.confine(cpus[0])
+        self.assert_lost(":", f"os.sched_setaffinity(0, {{{cpus[-1]}}})")
+
+    def test_counter_loss_fails_the_run_even_if_the_parent_ignores_sigchld(self):
+        self.assert_lost(":", "signal.signal(signal.SIGCHLD, signal.SIG_IGN)")
+
+    def test_counter_loss_stops_a_running_command(self):
+        self.assert_lost("sleep 600", end="was stopped unchecked")
+
+    def test_counter_loss_is_known_once_a_command_that_left_a_process_exits(self):
+        """If kill() then fails, its error needs the reason."""
+        shell = self.scratch / "unreadable-shell"
+        shutil.copyfile(shutil.which("sh"), shell)
+        shell.chmod(0o111)
+        with self.counting_anywhere():
+            tree = runbudget._platform.Tree()
+            self.addCleanup(tree.close)
+            self.addCleanup(tree.kill)
+            tree.start(["sh", "-c", f"{shell} -c 'sleep 600 &'"], None, os.environ, lambda: None)
+        # The command may be over before the first pass.
+        os.waitid(os.P_PID, tree.child.pid, os.WEXITED | os.WNOWAIT)
+        self.assertTrue(tree.wait(PATIENCE))
+        self.assertTrue(tree.instructions().lost)
+
+    def test_too_few_file_descriptors_fail_the_run_before_it_starts_saying_why(self):
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        free = os.open(os.devnull, os.O_RDONLY)
+        os.close(free)
+        cpus = len(runbudget._platform._cpus())
+        # Beside the counter, room for no perf buffer, for all but one, and for all but none to start the command.
+        for room, reason in (
+            (0, "open the perf buffer"),
+            (cpus - 1, "open the perf buffer"),
+            (cpus, "start the"),
+        ):
+            with self.subTest(room):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (free + 1 + room, limits[1]))
+                self.assert_refused(f"cannot {reason} ", self.counting_anywhere())
+
+    def test_a_refused_change_of_cpus_fails_the_run_before_it_starts_saying_why(self):
+        refused = mock.patch.object(os, "sched_setaffinity", side_effect=PermissionError(1, "refused"))
+        self.assert_refused(
+            "the command could switch to: [Errno 1] refused", self.counting_anywhere(), refused
+        )
+
+    def test_a_perf_buffer_overflow_leaves_the_run_unchecked_even_without_a_lost_record(self):
+        platform, go = runbudget._platform, self.scratch / "go"
+        # Each subshell adds a 40-byte FORK and a 40-byte EXIT to the same ring.
+        self.confine(min(os.sched_getaffinity(0)))
+        for case, full in (("at the end", True), ("with records to follow", False)):
+            self.out.unlink(missing_ok=True)
+            with (
+                self.subTest(case),
+                mock.patch.object(platform, "_RING", 2 * mmap.PAGESIZE),
+                self.counting_anywhere(),
+            ):
+                script = f"i=0; while [ $i -lt {platform._RING // 40} ]; do (:); i=$((i + 1)); done"
+                if not full:
+                    script += f"; echo > {self.out}; until [ -e {go} ]; do read _ < {self.out}; done; (:)"
+                tree = platform.Tree()
+                self.addCleanup(tree.close)
+                tree.start(["sh", "-c", script], None, os.environ, lambda: None)
+                if not full:
+                    self.await_out()
+                    tree._look()
+                    go.touch()
+                while not tree.wait(PATIENCE):
+                    pass
+                tree.kill()
+                count = tree.final()
+                self.assertEqual((count.problem, count.lost), (platform._DROPPED, True))
+                self.assertEqual(any(ring.full for ring in tree._rings), full)
+
+    def test_exit_after_exec_signals_counter_loss_only_if_no_code_mapping_intervenes(self):
+        platform = runbudget._platform
+        started = (10, platform._PERF_RECORD_COMM, 7, "job")
+        mapped = (20, platform._PERF_RECORD_MMAP, 7, None)
+        exited = (30, platform._PERF_RECORD_EXIT, 7, None)
+        # Each pair gives the records read from CPU 0 and CPU 1 in one pass.
+        for case, looks, lost in (
+            ("mapped", [([started, mapped, exited], [])], False),
+            ("not mapped", [([started, exited], [])], True),
+            ("exec and exit in separate passes", [([started], []), ([], [exited])], True),
+            ("mapped on another CPU", [([mapped], [started, exited])], False),
+            ("mapping read one pass late", [([], [started, exited]), ([mapped], [])], False),
+        ):
+            with self.subTest(case), mock.patch.object(platform, "_records", iter):
+                tree = platform.Tree()
+                self.addCleanup(tree.close)
+                # An empty pass processes the deferred records.
+                tree._rings = [
+                    mock.Mock(full=False, read=mock.Mock(side_effect=[*ring, []])) for ring in zip(*looks)
+                ]
+                for _ in (*looks, None):
+                    tree._look()
+                self.assertEqual("Linux stopped counting instructions at job " in (tree._lost or ""), lost)
 
     def test_a_refused_counter_fails_the_run_before_it_starts_saying_why(self):
         def refused(*arguments):

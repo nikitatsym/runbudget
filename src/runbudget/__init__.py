@@ -291,6 +291,8 @@ def _supervise(command, budget, signals, *, name, env, cwd=None):
                 f". The run also exceeded its budget: at least {seen.value:_} instructions on {key}. "
                 f"{budget.advice(key)}"
             )
+        elif seen.lost:
+            broke = f". The count was already unreliable: {seen.problem}"
         left = tree.running() if stopped is None else None
     finally:
         # Always close the tree. The last cleanup failure takes precedence and chains earlier errors.
@@ -340,7 +342,7 @@ def _watch(tree, limit, signals):
         count = tree.instructions()
         if exited:
             return None, count
-        if _past(count, limit) or not count.floor:
+        if _past(count, limit) or not count.floor or count.lost:
             return tree.running(), count
 
 

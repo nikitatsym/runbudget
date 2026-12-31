@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import runbudget
+from runbudget._common import Count
 
 if os.name == "nt":
     from runbudget import _helper, _install, _pipe
@@ -150,7 +151,7 @@ class WindowsTraceTest(unittest.TestCase):
         with mock.patch.object(tree, "_accounting", return_value=mock.Mock(TotalProcesses=4)):
             self.assertEqual(
                 tree.final(),
-                (
+                Count(
                     5,
                     "the trace did not deliver the events up to the run's end in time; the trace saw 3 of its "
                     "processes start, its job 4",
@@ -169,9 +170,9 @@ class WindowsTraceTest(unittest.TestCase):
         ):
             with self.subTest(bits):
                 tree._helper = mock.Mock(ask=mock.Mock(return_value=(5, 1, bits, failures)))
-                value, problem, counted_floor = tree.instructions()
-                self.assertEqual(counted_floor, floor)
-        self.assertEqual(problem, "the helper failed to read events (2 x struct.error)")
+                count = tree.instructions()
+                self.assertEqual(count.floor, floor)
+        self.assertEqual(count.problem, "the helper failed to read events (2 x struct.error)")
 
     def test_the_end_of_a_run_waits_for_no_events_once_their_reader_has_ended(self):
         reader = mock.Mock(clock=[0], **{"thread.is_alive.return_value": False})
