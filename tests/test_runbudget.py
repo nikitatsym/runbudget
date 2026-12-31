@@ -1293,7 +1293,8 @@ class BudgetTest(Scratch):
         def tree(count):
             return f"for _ in range(2):\n    subprocess.run([sys.executable, '-c', {STEADY.format(count)!r}], check=True)\n"
 
-        n = 10**8
+        # On an M1 a run now and then takes 40 million instructions more, which beside less work passes ADDED_SHIFT.
+        n = 4 * 10**8
         base, once, thrice = self.count(loop(0)), self.count(loop(n)), self.count(loop(3 * n))
         work = once - base
         self.assertGreater(work, G / 2)
