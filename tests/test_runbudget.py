@@ -8,6 +8,7 @@ import _thread
 import contextlib
 import ctypes
 import errno
+import functools
 import io
 import itertools
 import json
@@ -16,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -376,16 +378,25 @@ class DecisionTest(unittest.TestCase):
     def test_a_count_that_is_not_the_runs_whole_work_passes_no_run_and_breaks_one_only_as_a_floor(self):
         whole, floor, loose = Count(200, None), Count(200, "shared"), Count(200, "garbled", False)
         lost = Count(200, "sudo", lost=True)
+        breach = "^job broke its budget: {}200 instructions on .* wall. {}Its limit"
+        at_least = functools.partial(breach.format, "at least ")
         for case, tree, limit, error, message in (
-            ("short of the limit", FakeTree(floor), 200, runbudget.Unchecked, "^job: shared, so"),
-            ("past it all the same", FakeTree(floor), 199, runbudget.BudgetExceeded, "^job broke its budget"),
+            ("complete count", FakeTree(whole), 199, runbudget.BudgetExceeded, breach.format("", "")),
+            ("at the limit", FakeTree(floor), 200, runbudget.Unchecked, "^job: shared, so"),
+            (
+                "lower bound above the limit",
+                FakeTree(floor),
+                199,
+                runbudget.BudgetExceeded,
+                at_least("The count is a lower bound: shared. "),
+            ),
             ("lost at the limit", FakeTree(lost), 200, runbudget.Unchecked, "^job: sudo, so"),
             (
                 "counter lost over budget",
                 FakeTree(lost, looks=3),
                 199,
                 runbudget.BudgetExceeded,
-                "^job broke its budget",
+                at_least("The count is a lower bound: sudo. "),
             ),
             ("may be too high", FakeTree(loose, looks=3), 100, runbudget.Unchecked, "^job: garbled, so"),
             ("so at the end", FakeTree(whole, loose, looks=3), 100, runbudget.Unchecked, "^job: garbled, so"),
@@ -787,12 +798,14 @@ class RefusalTest:
         ):
             self.assert_only_survivor(*self.end_run(runbudget.Unchecked, "stopped", "sleep", "600"))
 
-    def test_nested_runs_report_the_surviving_command_and_remove_temporary_directories(self):
+    def test_single_and_nested_runs_report_survivors_and_remove_temporary_directories(self):
         run = [sys.executable, self.script("refusing.py", REFUSING), self.out, "measure", "--"]
-        command = ["sh", "-c", 'echo $$ > "$0"; exec sleep 600', self.out]
         report = self.scratch / "report"
-        for runs in (1, 2):
-            with self.subTest(runs=runs):
+        # The surviving sleep is either the command itself or its child.
+        scripts = ('echo $$ > "$0"; exec sleep 600', 'sleep 600 & echo $! > "$0"; wait')
+        for runs, script in itertools.product((1, 2), scripts):
+            command = ["sh", "-c", script, self.out]
+            with self.subTest(runs=runs, script=script):
                 self.out.unlink(missing_ok=True)
                 with report.open("w") as output:
                     supervisor = subprocess.Popen(
@@ -908,6 +921,58 @@ class LinuxTest(RefusalTest, Scratch):
         self.confine(cpus[0])
         self.assert_lost(":", f"os.sched_setaffinity(0, {{{cpus[-1]}}})")
 
+    def test_verifying_a_run_on_one_cpu_requires_monitoring_that_cpu(self):
+        cpu = min(os.sched_getaffinity(0))
+        self.confine(cpu)
+        with mock.patch.object(runbudget._platform, "_cpus", return_value=[cpu]):
+            self.assertEqual(self.run_shell(0o755, ":"), 0)
+        # Without process records we cannot tell whether the shell lost its counter.
+        for mode in (0o755, 0o111):
+            with (
+                self.subTest(oct(mode)),
+                mock.patch.object(runbudget._platform, "_cpus", return_value=[]),
+                self.assertRaisesRegex(runbudget.Unchecked, "^job: the run used an unmonitored CPU"),
+            ):
+                self.run_shell(mode, ":")
+
+    def test_even_a_brief_move_to_an_unmonitored_cpu_leaves_the_count_unverified(self):
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) < 2:
+            # test-skip: only one CPU is available, so the process cannot switch CPUs
+            self.skipTest("only one CPU is available, so the process cannot switch CPUs")
+        first, last = {cpus[0]}, {cpus[-1]}
+        away = f"os.sched_setaffinity(0, {last})"
+        back = f"{away}; sum(range(10**5)); os.sched_setaffinity(0, {first})"
+        self.confine(cpus[0])
+        for case, watched, before, unwatched in (
+            ("moved", first, away, True),
+            ("moved and came back", first, back, True),
+            ("moved to another watched CPU", first | last, away, False),
+        ):
+            # On the round trip, keep the shell readable to rule out counter loss as the cause of failure.
+            mode = 0o111 if case == "moved" else 0o755
+            with (
+                self.subTest(case),
+                mock.patch.object(runbudget._platform, "_cpus", return_value=watched),
+                self.assertRaisesRegex(
+                    runbudget.Unchecked, "^job: the run used an unmonitored CPU where Linux may have stopped"
+                )
+                if unwatched
+                else contextlib.nullcontext(),
+            ):
+                self.assertEqual(self.run_shell(mode, ":", before), 0)
+
+    def test_a_count_from_an_unmonitored_cpu_can_still_prove_a_breach(self):
+        with (
+            self.counting_anywhere(),
+            mock.patch.object(runbudget._platform, "_cpus", return_value=[]),
+            self.assertRaisesRegex(
+                runbudget.BudgetExceeded,
+                "budget: at least .* The count is a lower bound: the run used an unmonitored CPU",
+            ),
+        ):
+            runbudget.run([sys.executable, "-c", "while True: pass"], limit={KEY: G})
+
     def test_counter_loss_fails_the_run_even_if_the_parent_ignores_sigchld(self):
         self.assert_lost(":", "signal.signal(signal.SIGCHLD, signal.SIG_IGN)")
 
@@ -935,15 +1000,30 @@ class LinuxTest(RefusalTest, Scratch):
         free = os.open(os.devnull, os.O_RDONLY)
         os.close(free)
         cpus = len(runbudget._platform._cpus())
-        # Beside the counter, room for no perf buffer, for all but one, and for all but none to start the command.
+        # On glibc, close_fds=False lets Popen start a command with fewer descriptors than kill() needs.
+        spawning = functools.partial(subprocess.Popen, close_fds=False)
+        # Room left after the counter and timer, before opening one buffer per CPU.
         for room, reason in (
+            (-1, "open the perf timer"),
             (0, "open the perf buffer"),
             (cpus - 1, "open the perf buffer"),
             (cpus, "start the"),
+            (cpus + 1, "start the"),
+            (cpus + 2, "start the"),
         ):
             with self.subTest(room):
-                resource.setrlimit(resource.RLIMIT_NOFILE, (free + 1 + room, limits[1]))
-                self.assert_refused(f"cannot {reason} ", self.counting_anywhere())
+                resource.setrlimit(resource.RLIMIT_NOFILE, (free + 2 + room, limits[1]))
+                self.assert_refused(
+                    f"cannot {reason}",
+                    self.counting_anywhere(),
+                    mock.patch.object(subprocess, "Popen", spawning),
+                )
+        with self.subTest("just enough"), self.counting_anywhere():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (free + 2 + cpus + 3, limits[1]))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(runbudget.run(["sh", "-c", "sleep 600 & :"], ROOMY), 0)
+            self.assertIn("left these running, which were killed", stderr.getvalue())
 
     def test_a_refused_change_of_cpus_fails_the_run_before_it_starts_saying_why(self):
         refused = mock.patch.object(os, "sched_setaffinity", side_effect=PermissionError(1, "refused"))
@@ -1002,6 +1082,33 @@ class LinuxTest(RefusalTest, Scratch):
                 for _ in (*looks, None):
                     tree._look()
                 self.assertEqual("Linux stopped counting instructions at job " in (tree._lost or ""), lost)
+
+    def test_exec_without_a_code_mapping_or_exit_marks_the_count_as_lost(self):
+        platform = runbudget._platform
+        started = (10, platform._PERF_RECORD_COMM, 7, "job")
+        with (
+            mock.patch.object(platform, "_records", iter),
+            mock.patch.object(platform, "_ran", return_value=0),
+            self.counting(),
+        ):
+            tree = platform.Tree()
+            self.addCleanup(tree.close)
+            tree._counter = platform._instruction_counter()
+            reads = itertools.chain([[started]], itertools.repeat([]))
+            tree._rings = [mock.Mock(full=False, read=mock.Mock(side_effect=reads))]
+            count = tree.final()
+        self.assertEqual((count.problem, count.lost), (platform._DROPPED, True))
+
+    def test_the_latest_perf_timestamp_falls_within_the_run_on_clock_monotonic_raw(self):
+        clock = functools.partial(time.clock_gettime_ns, time.CLOCK_MONOTONIC_RAW)
+        with self.counting():
+            tree = runbudget._platform.Tree()
+            self.addCleanup(tree.close)
+            began = clock()
+            tree.start(["true"], None, os.environ, lambda: None)
+        while not tree.wait(PATIENCE):
+            pass
+        self.assertTrue(began < tree._newest < clock(), (began, tree._newest))
 
     def test_a_refused_counter_fails_the_run_before_it_starts_saying_why(self):
         def refused(*arguments):
@@ -1132,7 +1239,7 @@ class MacTest(RefusalTest, Scratch):
         self.assertEqual(caught.exception.code, 128 + signal.SIGHUP)
         self.assert_cleaned_up()
 
-    def test_sighup_just_after_go_leaves_no_process_in_the_coalition(self):
+    def test_sighup_after_sending_the_command_leaves_the_coalition_empty(self):
         platform = runbudget._platform
         command = [sys.executable, str(self.script("command.py", ORPHANING)), str(self.out)]
         with self.counting():
@@ -1182,15 +1289,115 @@ class MacTest(RefusalTest, Scratch):
         self.assertEqual(self.trees, [])
         self.assertFalse(self.out.exists())
 
-    def test_runbudget_kills_the_job_if_it_cannot_stop_the_command(self):
-        job, command = [subprocess.Popen(["sleep", "600"]) for _ in range(2)]
+    def test_missing_inaccessible_or_foreign_outer_runs_prevent_job_creation(self):
+        own, foreign, closed = [self.scratch / name for name in ("own", "foreign", "closed")]
+        for directory in (own, foreign, closed):
+            directory.mkdir()
+        for directory in (own, closed):
+            (directory / "coalitions").mkdir()
+        # Use a root-owned directory without running the test as root.
+        (foreign / "coalitions").symlink_to("/usr")
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        for case, outer, reason in (
+            ("nearest run has UID 0", (own, foreign), "outer run at .* has UID 0, inner run has UID"),
+            ("outermost run has UID 0", (foreign, own), "outer run at .* has UID 0, inner run has UID"),
+            ("inaccessible", (own, closed), "cannot check the outer run at .* Permission denied"),
+            ("missing", (self.scratch / "gone", own), "cannot check the outer run at .* No such file"),
+        ):
+            self.trees.clear()
+            with (
+                self.subTest(case),
+                mock.patch.dict(os.environ, {"RUNBUDGET_OUTER": os.pathsep.join(map(str, outer))}),
+                mock.patch.object(tempfile, "tempdir", str(self.scratch)),
+            ):
+                with self.assertRaisesRegex(runbudget.Unchecked, reason):
+                    runbudget.run(["true"], ROOMY)
+                self.assertEqual(self.trees, [])
+                self.assertEqual(list(self.scratch.glob("runbudget-*")), [])
+
+    def test_shutdown_resumes_a_suspended_job_even_if_the_command_survives(self):
+        kill = runbudget._platform.Tree.kill
+
+        def suspending(tree):
+            os.kill(tree._job, signal.SIGSTOP)
+            return kill(tree)
+
+        for case, denied, expected in (
+            ("command stopped", (), runbudget.BudgetExceeded),
+            ("command not stopped", None, runbudget.Unchecked),
+        ):
+            self.trees.clear()
+            with (
+                self.subTest(case),
+                mock.patch.object(runbudget, "GRACE", 0.2),
+                mock.patch.object(runbudget._platform.Tree, "kill", suspending),
+            ):
+                _, command, left = self.end_run(expected, "past", "sleep", "600", denied=denied)
+                self.assertEqual(left, [] if denied == () else [command])
+                self.assert_cleaned_up()
+
+    def test_on_sigterm_before_startup_the_job_removes_the_directory_only_if_disconnected(self):
+        for supervised in (True, False):
+            with self.subTest(supervised=supervised):
+                directory = self.scratch / f"{supervised}"
+                directory.mkdir()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(directory / "socket"))
+                    listener.listen(1)
+                    listener.settimeout(PATIENCE)
+                    job = subprocess.Popen(
+                        [sys.executable, "-I", str(runbudget._platform._JOB), str(directory)],
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.addCleanup(job.wait)
+                    self.addCleanup(job.kill)
+                    supervisor, _ = listener.accept()
+                with supervisor:
+                    with supervisor.makefile("rb") as said:
+                        said.readline()
+                    # Queue SIGTERM and any disconnect before the job resumes.
+                    job.send_signal(signal.SIGSTOP)
+                    if not supervised:
+                        supervisor.close()
+                    job.send_signal(signal.SIGTERM)
+                    job.send_signal(signal.SIGCONT)
+                    self.assertEqual(job.wait(10), 128 + signal.SIGTERM)
+                self.assertEqual(directory.exists(), supervised)
+
+    def test_the_run_directory_contains_no_copy_of_the_secret_environment_value(self):
+        search = """
+directory = Path(os.environ["RUNBUDGET_OUTER"])
+files = [path for path in directory.rglob("*") if path.is_file()]
+Path(sys.argv[1]).write_text(repr([path.name for path in files if os.environb[b"SECRET"] in path.read_bytes()]))
+"""
+        command = [sys.executable, str(self.script("search.py", search)), str(self.out)]
+        with (
+            self.counting(),
+            mock.patch.object(runbudget._platform.Tree, "final", lambda tree: Count(1, None)),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            env = {**os.environ, "SECRET": "known to the command alone"}
+            self.assertEqual(runbudget.run(command, ROOMY, env=env), 0)
+        self.assertEqual(self.out.read_text(), "[]")
+
+    def test_a_suspended_nested_job_can_clean_up_even_if_its_command_survives(self):
+        # Unlike sleep, this job needs to resume to run its SIGTERM handler.
+        ready = self.scratch / "ready"
+        handling = [sys.executable, str(self.script("stops.py", COUNTING_STOPS)), str(ready)]
+        job, command = [subprocess.Popen(arguments) for arguments in (handling, ["sleep", "600"])]
         for process in (job, command):
             self.addCleanup(process.wait)
             self.addCleanup(process.kill)
+        while not ready.exists():
+            time.sleep(0.01)
+        job.send_signal(signal.SIGSTOP)
         self.out.write_text(str(command.pid))
         tree = runbudget._platform.Tree()
         self.addCleanup(shutil.rmtree, tree._directory)
-        tree._job, tree._coalition = job.pid, runbudget._platform._coalition(job.pid)
+        tree._answered, tree._coalition = True, runbudget._platform._coalition(job.pid)
+        registration = {"coalition": tree._coalition, "job": job.pid}
+        (tree._directory / "coalitions" / "below.json").write_text(json.dumps(registration))
         with (
             self.refusing(),
             mock.patch.object(runbudget, "GRACE", 0),
@@ -1198,7 +1405,7 @@ class MacTest(RefusalTest, Scratch):
             self.assertRaisesRegex(runbudget.Unchecked, f"Still running: {command.pid} sleep$"),
         ):
             tree._kill()
-        self.assertEqual(job.wait(10), -signal.SIGTERM)
+        self.assertTrue(ready.read_text(), "the job did not record SIGTERM before exiting")
         self.assertIsNone(command.poll())
 
     def test_a_new_directory_at_the_path_of_a_finished_nested_run_is_left_alone(self):

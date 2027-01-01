@@ -194,14 +194,26 @@ Which runners count, as tried in December 2026:
 
 It needs `kernel.perf_event_paranoid` at 2 or lower, or `CAP_PERFMON`
 (`CAP_SYS_ADMIN` where Debian's kernel sets it to 3). Docker's default profile
-asks for the capability in any case: `docker run --cap-add PERFMON`. For each
-CPU a run takes a file descriptor and at least 36 KB of locked memory.
+asks for the capability in any case: `docker run --cap-add PERFMON`. Each run
+needs one file descriptor and at least 36 KB of locked memory per available
+CPU. The more CPUs runbudget monitors, the longer it takes to start each
+process or thread. This adds up in runs that start thousands of them.
+
+Starting hundreds of programs at once can overflow a perf buffer. If the run
+fails as unchecked (125) with "process records may be missing", try starting
+fewer programs at once.
 
 When a process gains privileges on starting a program or runs a file it
 cannot read, Linux stops counting it and everything it starts from then on.
 Even `ping` or a helper such as `newuidmap` in rootless Podman can trigger
-this. runbudget tries to stop the whole run. It reports the run as unchecked
-(125) unless the partial count already proves a budget breach.
+this. If runbudget detects the loss, it tries to stop the whole run.
+
+At the end of the run, runbudget also checks whether it used a CPU that was
+unavailable at the start, for example after a change to a container's CPU set.
+On that CPU, runbudget cannot tell whether Linux stopped counting.
+
+In either case the run fails as unchecked (125) unless the count proves a
+budget breach and runbudget can stop the run (124).
 
 If the work needs root, start runbudget itself as root instead of using
 `sudo` inside the run. The whole command then runs as root, so do this only
@@ -209,8 +221,11 @@ if you trust all of it.
 
 ### macOS
 
-Nothing to set up. A command that clears `RUNBUDGET_OUTER` from its environment
-hides the held runs below it from the runs above.
+Nothing to set up. A command that clears `RUNBUDGET_OUTER` hides nested runs
+from the outer run. By default `sudo` clears it, so the outer run does not
+count the command in `sudo runbudget ...`. If `sudo` preserves the variable
+but switches users, the inner run fails as unchecked (125) before its command
+starts. The outer run needs permission to stop the inner one.
 
 ### Windows
 

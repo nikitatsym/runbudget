@@ -3,6 +3,7 @@ src/runbudget/_linux.py#_unless_gone: no-report: any process of a run may exit a
 src/runbudget/__init__.py#_exit_code: no-report: hold() and the runbudget command end their process here, passing the error to the parent through standard error and exit code 125
 src/runbudget/_helper.py#Events.on_event: no-report: an exception cannot cross the ctypes callback; the run's state and the pipe carry the failure to its client
 tests/test_runbudget.py#BudgetTest: test-skip: `time -l` is macOS's
+tests/test_runbudget.py#LinuxTest.test_even_a_brief_move_to_an_unmonitored_cpu_leaves_the_count_unverified: test-skip: only one CPU is available, so the process cannot switch CPUs
 tests/test_runbudget.py: test-skip: launchd jobs are macOS's
 tests/test_runbudget.py: test-skip: perf_event_open is Linux's
 tests/test_runbudget.py: test-skip: this machine counts instructions; BudgetTest holds runs to budgets

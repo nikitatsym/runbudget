@@ -1,11 +1,10 @@
-"""The launchd job runbudget runs a command in on macOS: `python -I _job.py DIRECTORY LABEL`, standard library
-only.
+"""macOS launchd job: `python -I _job.py DIRECTORY [SERVICE]`. Standard library only.
 
-Connects to the supervisor's socket DIRECTORY/socket, says its pid, takes the supervisor's standard output and
-error, and waits for its word: "go" or "stop". On "go" it runs the command DIRECTORY/spec.json describes, with
-the null device as its input, and says how it ended, or why it could not start. Without "go" it runs nothing.
-SIGTERM ends its wait for the command. A job whose supervisor went away removes DIRECTORY, and itself unless a
-supervisor above, which counts its coalition too and removes it, is left.
+Over DIRECTORY/socket the job sends its PID, receives stdout and stderr, then reads the command, working
+directory and environment. It runs the command with empty stdin and reports its exit code or startup error.
+
+If the supervisor disconnects, the job removes DIRECTORY. Only the outermost job gets its launchd service
+name so it can remove itself. The outermost supervisor removes any registered jobs left by nested runs.
 """
 
 import json
@@ -18,54 +17,59 @@ import subprocess
 import sys
 from pathlib import Path
 
-directory, label = Path(sys.argv[1]), sys.argv[2]
-spec = json.loads((directory / "spec.json").read_text())
-# Whether the supervisor heard how the command ended, or told this job to stop.
-heard = False
+directory, service = Path(sys.argv[1]), sys.argv[2:]
 
 
-def stop_waiting(number, frame):
-    global heard
+def stop(number, frame):
     signal.signal(number, signal.SIG_IGN)
-    # After "go" the supervisor sends nothing: its socket turns readable only when it is gone.
-    heard = not select.select([supervisor], [], [], 0)[0]
-    sys.exit(128 + number)
+    # Drain any pending command data to distinguish EOF from a supervisor still connected.
+    while select.select([supervisor], [], [], 0)[0]:
+        if not supervisor.recv(4096):
+            sys.exit(128 + number)
+    # The supervisor handles cleanup. Skip the finally blocks below.
+    os._exit(128 + number)
+
+
+def answer(ended):
+    """Report the result and wait for SIGTERM or for the supervisor to disconnect."""
+    supervisor.sendall(json.dumps(ended).encode() + b"\n")
+    words.readline()
 
 
 try:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as supervisor:
-        supervisor.connect(str(directory / "socket"))
-        supervisor.sendall(json.dumps({"pid": os.getpid()}).encode() + b"\n")
-        _, (stdout, stderr), _, _ = socket.recv_fds(supervisor, 1, 2)
-        word = supervisor.makefile("rb").readline()
-        if word == b"go\n":
-            try:
-                command = subprocess.Popen(
-                    spec["command"],
-                    cwd=spec["cwd"],
-                    env=spec["env"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout,
-                    stderr=stderr,
-                )
-            except OSError as error:
-                supervisor.sendall(
-                    json.dumps({"error": [error.errno, error.strerror, error.filename]}).encode() + b"\n"
-                )
-                heard = True
-                raise
-            signal.signal(signal.SIGTERM, stop_waiting)
-            code = command.wait()
-            # Do not let SIGTERM interrupt the cleanup below.
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            supervisor.sendall(json.dumps({"code": code}).encode() + b"\n")
-        heard = word in (b"go\n", b"stop\n")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as supervisor:
+            supervisor.connect(str(directory / "socket"))
+            # Once the supervisor has our PID it may signal us.
+            signal.signal(signal.SIGTERM, stop)
+            supervisor.sendall(json.dumps({"pid": os.getpid()}).encode() + b"\n")
+            _, (stdout, stderr), _, _ = socket.recv_fds(supervisor, 1, 2)
+            words = supervisor.makefile("rb")
+            word = words.readline()
+            # A partial command at EOF must not run, even if it is valid JSON.
+            if word.endswith(b"\n"):
+                spec = json.loads(word)
+                try:
+                    command = subprocess.Popen(
+                        spec["command"],
+                        cwd=spec["cwd"],
+                        env=spec["env"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                except OSError as error:
+                    answer({"error": [error.errno, error.strerror, error.filename]})
+                    raise
+                answer({"code": command.wait()})
+    finally:
+        # Do not let SIGTERM interrupt the cleanup below.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 finally:
-    if not heard:
-        try:
-            shutil.rmtree(directory)
-        finally:
-            if spec["outer"] == [str(directory)]:
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                # Removing the job ends this process as well, so its outcome has no one to read it.
-                subprocess.run(["launchctl", "bootout", f"user/{os.getuid()}/{label}"])
+    try:
+        shutil.rmtree(directory)
+    finally:
+        if service:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            # Removing the job ends this process as well, so its outcome has no one to read it.
+            subprocess.run(["launchctl", "bootout", *service])

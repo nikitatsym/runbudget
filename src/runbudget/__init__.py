@@ -314,6 +314,9 @@ def _supervise(command, budget, signals, *, name, env, cwd=None):
         )
         if _past(count, limit):
             end = "exited" if stopped is None else "was stopped"
+            if count.problem:
+                spent = f"at least {spent}"
+                took += f". The count is a lower bound: {count.problem}"
             breach = f"{name} broke its budget: {spent} when it {end}, {took}. {budget.advice(key)}{running}"
             return tree.returncode, breach
         if count.problem:

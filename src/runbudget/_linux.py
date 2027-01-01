@@ -38,8 +38,10 @@ _PERF_FLAGS = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 6 | 1 << 12
 _PERF_TYPE_SOFTWARE = 1
 _PERF_COUNT_SW_DUMMY = 9
 _PERF_SAMPLE_TIME = 4
-# inherit, exclude_kernel, exclude_hv, mmap, comm, task, watermark, sample_id_all
-_PERF_RECORD_FLAGS = 1 << 1 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 13 | 1 << 14 | 1 << 18
+# mmap, comm, task, watermark, sample_id_all, use_clockid
+_PERF_RECORD_FLAGS = _PERF_FLAGS | 1 << 8 | 1 << 9 | 1 << 13 | 1 << 14 | 1 << 18 | 1 << 25
+# With perf's default clock, timestamps from different CPUs can put an exit before the corresponding exec.
+_PERF_CLOCK = time.CLOCK_MONOTONIC_RAW
 _PERF_RECORD_MMAP, _PERF_RECORD_LOST, _PERF_RECORD_COMM, _PERF_RECORD_EXIT = 1, 2, 3, 4
 _PERF_RECORD_MISC_COMM_EXEC = 1 << 13
 _PERF_FLAG_FD_CLOEXEC = 8
@@ -47,8 +49,8 @@ _PERF_PARANOID = "/proc/sys/kernel/perf_event_paranoid"
 _PMUS = "/sys/bus/event_source/devices"
 _KILL_STEP = 0.02
 _SIGKILL_PATIENCE = 10.0
-# Original 64-byte perf_event_attr: type, size, config, sample period, sample type, read format, flags, wakeup.
-_ATTR = struct.Struct("IIQQQQQI12x")
+# perf_event_attr through clockid. The 40 bytes after wakeup cover fields this counter does not use.
+_ATTR = struct.Struct("IIQQQQQI40xi")
 # A counter's value with the times it was enabled and running, in nanoseconds.
 _READING = struct.Struct("QQQ")
 # Ring sizes must be powers of two in pages. Concurrent runs share the user's perf memory allowance.
@@ -63,10 +65,13 @@ _QUAD = struct.Struct("Q")
 # Allow PATH_MAX plus overhead for an MMAP record when checking for possible overflow.
 _LONGEST_RECORD = 4096 + 128
 _DROPPED = "runbudget cannot verify the count because process records may be missing"
+_UNWATCHED = "the run used an unmonitored CPU where Linux may have stopped counting instructions"
 _EVERY_CPU = range(1 << 14)
+# While watching the command via pidfd, we need another pidfd and a /proc file to signal a process.
+_TO_STOP = 3
 _NEEDED = (
-    "A run needs a file descriptor (`ulimit -n`) and locked memory (kernel.perf_event_mlock_kb, `ulimit -l`) for "
-    "each CPU: raise the limit or try fewer runs at once"
+    "Each run needs a file descriptor (`ulimit -n`) and locked memory (kernel.perf_event_mlock_kb, "
+    "`ulimit -l`) per CPU. Raise the relevant limit or, for locked memory, try fewer runs at once"
 )
 _fence_lock = threading.Lock()
 _fence_lock.acquire()
@@ -130,6 +135,7 @@ class Tree:
         self.child = None
         self._pidfd = None
         self._counter = None
+        self._timer = None
         self._rings = []
         self._late = []
         self._newest = 0
@@ -141,25 +147,28 @@ class Tree:
         return self.child.returncode
 
     def start(self, command, cwd, env, act):
-        """Start `command`, unless `act`, called just before, raises."""
+        """Set up counting, then start `command` unless `act` raises."""
         self._counter = _instruction_counter()
-        for cpu in _cpus():
-            try:
+        opening = "the perf timer"
+        try:
+            self._timer = _dummy_event(-1, _PERF_FLAGS)  # on any CPU
+            for cpu in _cpus():
+                opening = f"the perf buffer for CPU {cpu}"
                 self._rings.append(_Ring(cpu))
-            except OSError as error:
-                self._release()
-                raise runbudget.Unchecked(
-                    f"cannot open the perf buffer for CPU {cpu}: {error}. {_NEEDED}"
-                ) from error
+        except OSError as error:
+            self._release()
+            raise runbudget.Unchecked(f"cannot open {opening}: {error}. {_NEEDED}") from error
         act()
         try:
+            # Starting the command can take fewer descriptors than stopping it.
+            _check_free(_TO_STOP)
             self.child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
             self._pidfd = os.pidfd_open(self.child.pid)
         except OSError as error:
             self._release()
             if self.child is not None:
                 raise runbudget.Unchecked(
-                    f"the run's process {self.child.pid} cannot be watched: {error}"
+                    f"cannot watch the command with pidfd_open (PID {self.child.pid}): {error}"
                 ) from error
             if error.errno == errno.EMFILE:
                 raise runbudget.Unchecked(f"cannot start the command: {error}. {_NEEDED}") from error
@@ -196,9 +205,14 @@ class Tree:
 
     def final(self):
         """The instructions the run retired, once all of its processes have exited."""
-        # The second pass in instructions() handles any records this pass defers.
+        # The second pass handles any records the first one defers.
         self._look()
-        if self._lost is None and any(ring.full for ring in self._rings):
+        self._look()
+        # Time missing from the per-CPU total means the run used a CPU with no perf buffer.
+        if self._lost is None and sum(_ran(ring.descriptor) for ring in self._rings) < _ran(self._timer):
+            self._lost = _UNWATCHED
+        # Each exec should have a matching code mapping or exit by now.
+        if self._lost is None and (self._starting or any(ring.full for ring in self._rings)):
             self._lost = _DROPPED
         return self.instructions()
 
@@ -288,14 +302,14 @@ class Tree:
         self._release()
 
     def _release(self):
-        """Close the counter and the rings. After a failed start kill() needs their descriptors to look for
-        processes."""
+        """Free perf descriptors so kill() can open /proc files even if startup hit the descriptor limit."""
         for ring in self._rings:
             ring.close()
         self._rings.clear()
-        if self._counter is not None:
-            os.close(self._counter)
-            self._counter = None
+        for event in (self._counter, self._timer):
+            if event is not None:
+                os.close(event)
+        self._counter = self._timer = None
 
     def _walk(self):
         """Every process of the run, each after its parent. Reaps the exited orphans this process adopted,
@@ -325,20 +339,7 @@ class _Ring:
 
     def __init__(self, cpu):
         self.full = False
-        attr = _ATTR.pack(
-            _PERF_TYPE_SOFTWARE,
-            _ATTR.size,
-            _PERF_COUNT_SW_DUMMY,
-            0,
-            _PERF_SAMPLE_TIME,
-            0,
-            _PERF_RECORD_FLAGS,
-            _RING // 4,
-        )
-        self.descriptor = _perf_event_open(attr, cpu)
-        if self.descriptor < 0:
-            number = ctypes.get_errno()
-            raise OSError(number, os.strerror(number))
+        self.descriptor = _dummy_event(cpu, _PERF_RECORD_FLAGS)
         try:
             self._memory = mmap.mmap(self.descriptor, mmap.PAGESIZE + _RING, trackfd=False)
         except OSError:
@@ -370,6 +371,32 @@ class _Ring:
         os.close(self.descriptor)
 
 
+def _dummy_event(cpu, flags):
+    """Track CPU time without counting instructions. Use -1 for all CPUs combined."""
+    attr = _ATTR.pack(
+        _PERF_TYPE_SOFTWARE,
+        _ATTR.size,
+        _PERF_COUNT_SW_DUMMY,
+        0,
+        _PERF_SAMPLE_TIME,
+        _PERF_FORMAT_TIMES,
+        flags,
+        _RING // 4,
+        _PERF_CLOCK,
+    )
+    event = _perf_event_open(attr, cpu)
+    if event < 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return event
+
+
+def _ran(event):
+    """CPU time in nanoseconds. All timers share a clock, so the per-CPU times should sum to the total."""
+    _, _, running = _READING.unpack(os.read(event, _READING.size))
+    return running
+
+
 def _records(data):
     """Yield time, type, PID (undefined for LOST) and name (exec only) for the records used by the supervisor."""
     at = 0
@@ -390,6 +417,17 @@ def _fence():
     """Keep memory accesses on opposite sides of the lock operations in order, even on Arm."""
     _fence_lock.release()
     _fence_lock.acquire()
+
+
+def _check_free(count):
+    """Raise OSError unless this process can open `count` more file descriptors."""
+    opened = []
+    try:
+        for _ in range(count):
+            opened.append(os.open(os.devnull, os.O_RDONLY))
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)
 
 
 def _cpus():
@@ -429,7 +467,15 @@ def _instruction_counter():
     if _PERF_EVENT_OPEN is None:
         raise runbudget.Unchecked(f"runbudget does not know perf_event_open's number on {platform.machine()}")
     attr = _ATTR.pack(
-        _PERF_TYPE_HARDWARE, _ATTR.size, _PERF_COUNT_HW_INSTRUCTIONS, 0, 0, _PERF_FORMAT_TIMES, _PERF_FLAGS, 0
+        _PERF_TYPE_HARDWARE,
+        _ATTR.size,
+        _PERF_COUNT_HW_INSTRUCTIONS,
+        0,
+        0,
+        _PERF_FORMAT_TIMES,
+        _PERF_FLAGS,
+        0,
+        0,
     )
     fd = _perf_event_open(attr, -1)  # on any CPU
     if fd >= 0:

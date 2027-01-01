@@ -51,6 +51,8 @@ _START_PATIENCE = 30.0
 _KILL_STEP = 0.02
 _SIGKILL_PATIENCE = 10.0
 _EXIT_PATIENCE = 10.0
+# Every run waits for its job, which can exit in a millisecond.
+_EXIT_STEP = 0.001
 
 
 _Info = namedtuple("_Info", "start parent name")
@@ -100,6 +102,8 @@ class Tree:
         # Check the size of kinfo_proc before starting a command we might not be able to stop.
         _info(os.getpid())
         self._outer = [Path(path) for path in os.environ.get(_OUTER, "").split(os.pathsep) if path]
+        for directory in self._outer:
+            _check_outer(directory)
         self._directory = Path(tempfile.mkdtemp(prefix="runbudget-"))
         (self._directory / "coalitions").mkdir()
         self._label = f"runbudget.{os.getpid()}.{time.monotonic_ns()}"
@@ -107,9 +111,11 @@ class Tree:
         self._loaded = False
         self._start_by = None
         self._act = None
+        self._spec = None
         self._listener = None
         self._job_socket = None
         self._job = None
+        self._job_info = None
         self._coalition = None
         self._before = None
         self._registered = []
@@ -134,14 +140,12 @@ class Tree:
         `act`, called just before that, raises."""
         self._act = act
         outer = [*map(str, self._outer), str(self._directory)]
-        spec = {
+        self._spec = {
             "command": [os.fspath(part) for part in command],
             # The job runs in launchd's working directory, not this process's.
             "cwd": os.path.abspath(cwd or os.getcwd()),
             "env": {**env, _OUTER: os.pathsep.join(outer)},
-            "outer": outer,
         }
-        (self._directory / "spec.json").write_text(json.dumps(spec))
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(str(self._directory / "socket"))
         self._listener.listen(1)
@@ -156,7 +160,7 @@ class Tree:
                         "-B",
                         str(_JOB),
                         str(self._directory),
-                        self._label,
+                        *([] if self._outer else [f"{self._domain}/{self._label}"]),
                     ],
                     "RunAtLoad": True,
                     "KeepAlive": False,
@@ -184,6 +188,7 @@ class Tree:
         self._job_socket, _ = self._listener.accept()
         self._job_socket.settimeout(_START_PATIENCE)
         self._job = self._job_socket.getsockopt(_SOL_LOCAL, _LOCAL_PEERPID)
+        self._job_info = _info(self._job)
         self._message()
         # The standard output and error of this process, as a child of it would inherit them.
         socket.send_fds(self._job_socket, [b"\0"], [1, 2])
@@ -207,15 +212,18 @@ class Tree:
             "before": self._before,
         }
         for directory in self._outer:
-            if not directory.is_dir():
-                raise runbudget.Unchecked(
-                    f"the supervisor of the run above this one, at {directory}, is gone"
-                )
+            _check_outer(directory)
             path = directory / "coalitions" / f"{self._coalition}.json"
             write_json(path, registration)
             self._registered.append(path)
         self._act()
-        self._job_socket.sendall(b"go\n")
+        try:
+            # A killed supervisor could leave the command's environment on disk.
+            self._job_socket.sendall(json.dumps(self._spec).encode() + b"\n")
+        except TimeoutError as error:
+            raise runbudget.Unchecked(
+                f"could not send the command to launchd job {self._job} within {_START_PATIENCE:g} s"
+            ) from error
         self._went = True
         self._job_socket.settimeout(None)
 
@@ -248,45 +256,47 @@ class Tree:
         ]
 
     def kill(self):
-        """Kill every process of the run but the jobs, which exit once their commands have, read the run's
-        count a last time, after the jobs, and hand it to the runs above; return the CPU seconds it used. A job
-        that has not started its command is told to stop instead."""
-        if self._job is None:
-            return 0.0
+        """Stop the run, save the final count and return CPU seconds. Leave this job for close() and
+        record its coalition's usage for each enclosing run."""
         if not self._went:
-            if not self._answered and started(self._job) is not None:
-                self._job_socket.sendall(b"stop\n")
-            self._await_exit()
             return 0.0
         self._kill()
         self._final, cpu = self._count()
         after = _usage(self._coalition)
         for path in self._registered:
             write_json(path, {**read_json(path), "after": after})
-        if not self._answered:
-            # The job has exited, so any exit status it sent is already in the socket.
-            word = self._job_socket.makefile("rb").readline()
-            self._answered = True
-            self._ended = json.loads(word).get("code") if word else None
         return cpu
 
     def close(self):
+        """Keep the socket open until the job exits so it knows we are handling cleanup."""
+        connected = self._job_info is not None
         try:
             try:
-                self._unload()
+                labels = self._labels()
+                if not connected:
+                    # Removing the socket first could make a job still starting try to remove itself too.
+                    self._unload(labels)
             finally:
                 shutil.rmtree(self._directory)
+            if connected:
+                # A suspended job cannot handle launchd's SIGTERM until it resumes.
+                _signal(self._job, self._job_info, signal.SIGCONT)
+                self._unload(labels)
+                self._await_exit()
         finally:
-            # Closing the sockets first could make a job still waiting for instructions remove the directory.
             for connection in (self._job_socket, self._listener):
                 if connection is not None:
                     connection.close()
 
-    def _unload(self):
+    def _labels(self):
+        """The launchd jobs this run has to remove."""
         labels = [self._label] if self._loaded else []
         if not self._outer:
             # The jobs of runs below whose supervisors were killed are left for the outermost to remove.
             labels += [registration["label"] for registration in self._below()]
+        return labels
+
+    def _unload(self, labels):
         failures = []
         for label in labels:
             unloaded = _launchctl("bootout", f"{self._domain}/{label}")
@@ -323,12 +333,20 @@ class Tree:
             line += chunk
         return json.loads(line)
 
+    def _hear(self):
+        """Collect the exit code during shutdown. A disconnect or startup error leaves it unknown."""
+        if self._answered or not select.select([self._job_socket], [], [], 0)[0]:
+            return
+        word = self._job_socket.makefile("rb").readline()
+        self._answered = True
+        self._ended = json.loads(word).get("code") if word else None
+
     def _await_exit(self):
         deadline = time.monotonic() + _EXIT_PATIENCE
-        while started(self._job) is not None:
+        while started(self._job) == self._job_info.start:
             if time.monotonic() > deadline:
-                raise RuntimeError(f"the launchd job did not exit within {_EXIT_PATIENCE:g} s of 'stop'")
-            time.sleep(_KILL_STEP)
+                raise RuntimeError(f"job {self._job} still running {_EXIT_PATIENCE:g} s after removal")
+            time.sleep(_EXIT_STEP)
 
     def _registrations(self):
         """The paths of the registrations of the coalitions of the runs held below this one."""
@@ -383,14 +401,15 @@ class Tree:
         return sorted(members, key=lambda member: member[1].start)
 
     def _kill(self):
-        """Send SIGTERM to all but the jobs, then SIGKILL after GRACE seconds. Wait for the jobs too: a job
-        that just got 'go' may still start a command. If SIGKILL is denied for all remaining non-job processes,
-        end the jobs and raise Unchecked."""
+        """Send SIGTERM to non-job processes, then SIGKILL after GRACE seconds. Until this job replies it
+        might still start the command. Wait for nested jobs to exit. If permission to send SIGKILL is denied
+        for every remaining non-job process, ask the nested jobs to stop and raise Unchecked."""
         term_until = time.monotonic() + runbudget.GRACE
         sent = set()
         empty = stuck = False
         while True:
-            members = self._members()
+            self._hear()
+            members = [(pid, info) for pid, info in self._members() if pid != self._job or not self._answered]
             if not members:
                 # Recheck: a parent can fork and exit during the scan, hiding both processes.
                 if empty:
@@ -408,6 +427,10 @@ class Tree:
             # A nested run may register its job while we list the members.
             jobs = self._jobs()
             alive = [(pid, info) for pid, info in members if pid not in jobs]
+            for pid, info in members:
+                if pid in jobs:
+                    # A suspended job cannot react to command exit or supervisor disconnect.
+                    _signal(pid, info, signal.SIGCONT)
             refused = []
             for pid, info in alive:
                 for number in numbers:
@@ -421,16 +444,29 @@ class Tree:
             # A single scan may miss a child we can still kill.
             if now >= term_until and refused and refused == alive:
                 if stuck:
-                    waiting = [(pid, info) for pid, info in members if pid in jobs]
-                    if not waiting:
+                    below = [(pid, info) for pid, info in members if pid in jobs and pid != self._job]
+                    if not below:
                         raise left_running((pid, info.name) for pid, info in refused)
                     # A job waits for its command even if we cannot stop it. After SIGKILL it could not clean up.
-                    for pid, info in waiting:
+                    for pid, info in below:
                         _signal(pid, info, signal.SIGTERM)
                 stuck = True
             else:
                 stuck = False
             time.sleep(_KILL_STEP)
+
+
+def _check_outer(directory):
+    """Check that we can stat the outer run's coalitions directory and that its owner matches our UID."""
+    try:
+        owner = (directory / "coalitions").stat().st_uid
+    except OSError as error:
+        raise runbudget.Unchecked(f"cannot check the outer run at {directory}: {error}") from error
+    if owner != os.getuid():
+        raise runbudget.Unchecked(
+            f"nested runs on macOS must use the same user: outer run at {directory} has UID {owner}, "
+            f"inner run has UID {os.getuid()}"
+        )
 
 
 def _launchctl(*arguments):
